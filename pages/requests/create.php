@@ -148,6 +148,34 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_rap_pekerjaan' && $projectId)
         WHERE rc.project_id = ?
         ORDER BY rc.sort_order, rc.code, rs.sort_order, rs.code
     ", [$projectId]);
+
+    // Fetch available item types (upah, material, alat) per subcategory
+    $subcatTypesRows = dbGetAll("
+        SELECT DISTINCT rs.id as subcategory_id, pir.category as item_type
+        FROM rab_categories rc
+        JOIN rab_subcategories rs ON rs.category_id = rc.id
+        JOIN rap_items rap ON rap.subcategory_id = rs.id
+        JOIN project_ahsp pa ON rs.ahsp_id = pa.id
+        JOIN project_ahsp_rap par ON par.ahsp_code = pa.ahsp_code AND par.project_id = pa.project_id
+        JOIN project_ahsp_details_rap d ON d.ahsp_id = par.id
+        JOIN project_items_rap pir ON d.item_id = pir.id
+        WHERE rc.project_id = ? AND pir.category IN ('upah', 'material', 'alat')
+    ", [$projectId]);
+
+    $typesBySubcat = [];
+    foreach ($subcatTypesRows as $row) {
+        $subId = intval($row['subcategory_id']);
+        $type = strtolower(trim((string)$row['item_type']));
+        if ($type !== '') {
+            $typesBySubcat[$subId][$type] = true;
+        }
+    }
+
+    foreach ($rapItems as &$ri) {
+        $subId = intval($ri['subcategory_id']);
+        $ri['available_types'] = array_keys($typesBySubcat[$subId] ?? []);
+    }
+    unset($ri);
     
     echo json_encode(['success' => true, 'data' => $rapItems]);
     exit;
@@ -259,6 +287,9 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_items_by_selected_rap' && iss
     foreach ($subcatInfo as $sc) {
         $subId = intval($sc['id']);
         $subcatItems = $itemsBySubcat[$subId] ?? [];
+        if (empty($subcatItems)) {
+            continue;
+        }
         $subcatVolume = floatval($sc['subcat_volume'] ?? 0);
         
         // Calculate RAP unit cost for this item_type: sum(ahsp_coefficient * unit_price)
@@ -1775,6 +1806,13 @@ $(document).ready(function() {
     // =====================================
     // RAP PEKERJAAN CHECKBOX HANDLERS
     // =====================================
+    let rapSubcatAvailableTypes = {};
+    let itemLoadRequestSeq = 0;
+    const ITEM_TYPE_OPTIONS = [
+        { value: 'upah', label: 'Upah' },
+        { value: 'material', label: 'Material' },
+        { value: 'alat', label: 'Alat' }
+    ];
     
     // Load RAP Pekerjaan checkboxes on page load
     function loadRapPekerjaan() {
@@ -1810,6 +1848,7 @@ $(document).ready(function() {
     
     // Render RAP checkboxes table
     function renderRapCheckboxes(items) {
+        rapSubcatAvailableTypes = {};
         let html = '<table class="table table-sm table-hover mb-0">';
         html += '<thead class="table-dark"><tr>';
         html += '<th width="40" class="text-center"><input type="checkbox" class="form-check-input" id="selectAllRap" title="Pilih Semua"></th>';
@@ -1819,6 +1858,7 @@ $(document).ready(function() {
         
         let currentCategory = null;
         items.forEach(function(item) {
+            rapSubcatAvailableTypes[String(item.subcategory_id)] = Array.isArray(item.available_types) ? item.available_types : [];
             // Category header row
             if (item.category_code !== currentCategory) {
                 currentCategory = item.category_code;
@@ -1904,26 +1944,64 @@ $(document).ready(function() {
         onRapSelectionChange();
     });
     
-    // When selection changes, enable/disable item type dropdown
+    // When selection changes, update available item type options and enable/disable dropdown
     function onRapSelectionChange() {
         const selectedIds = getSelectedSubcategoryIds();
-        const currentType = $('#itemTypeSelect').val();
+        const $itemTypeSelect = $('#itemTypeSelect');
+        const currentType = $itemTypeSelect.val();
         
-        if (selectedIds.length > 0) {
-            $('#itemTypeSelect').prop('disabled', false);
-            if (currentType) {
-                // Trigger item type change to reload items with new selection
-                $('#itemTypeSelect').trigger('change');
-                return;
-            }
-        } else {
-            $('#itemTypeSelect').val('').prop('disabled', true);
+        if (selectedIds.length === 0) {
+            itemLoadRequestSeq++;
+            $itemTypeSelect
+                .html('<option value="">-- Pilih Pekerjaan dahulu --</option>')
+                .val('')
+                .prop('disabled', true);
             $('#itemCheckboxContainer').html('<div class="text-center text-muted py-4"><i class="mdi mdi-arrow-left"></i> Pilih Pekerjaan dahulu</div>');
             $('#addSelectedItemsBtn').prop('disabled', true);
             $('#selectedItemCount').text('0 item dipilih');
             return;
         }
-        // Reset item checkbox container if no itemType selected yet
+
+        // Determine which item types exist across all selected subcategories
+        const availableSet = new Set();
+        selectedIds.forEach(function(subId) {
+            const types = rapSubcatAvailableTypes[String(subId)] || [];
+            types.forEach(function(t) {
+                availableSet.add(t);
+            });
+        });
+
+        const availableOptions = ITEM_TYPE_OPTIONS.filter(function(opt) {
+            return availableSet.has(opt.value);
+        });
+
+        if (availableOptions.length === 0) {
+            itemLoadRequestSeq++;
+            $itemTypeSelect
+                .html('<option value="">-- Tidak ada jenis item tersedia --</option>')
+                .val('')
+                .prop('disabled', true);
+            $('#itemCheckboxContainer').html('<div class="text-center text-muted py-4"><i class="mdi mdi-alert-circle-outline"></i> Tidak ada item pada pekerjaan yang dipilih</div>');
+            $('#addSelectedItemsBtn').prop('disabled', true);
+            $('#selectedItemCount').text('0 item dipilih');
+            return;
+        }
+
+        // Rebuild options so only item types present in at least one selected pekerjaan are shown
+        let optionsHtml = '<option value="">-- Pilih Jenis Item --</option>';
+        availableOptions.forEach(function(opt) {
+            optionsHtml += '<option value="' + opt.value + '">' + opt.label + '</option>';
+        });
+        $itemTypeSelect.html(optionsHtml).prop('disabled', false);
+
+        if (currentType && availableSet.has(currentType)) {
+            $itemTypeSelect.val(currentType).trigger('change');
+            return;
+        }
+
+        // Reset item checkbox container if no valid itemType is selected
+        itemLoadRequestSeq++;
+        $itemTypeSelect.val('');
         $('#itemCheckboxContainer').html('<div class="text-center text-muted py-4"><i class="mdi mdi-arrow-left"></i> Pilih Jenis Item terlebih dahulu</div>');
         $('#addSelectedItemsBtn').prop('disabled', true);
         $('#selectedItemCount').text('0 item dipilih');
@@ -1933,6 +2011,7 @@ $(document).ready(function() {
     $(document).on('change', '#itemTypeSelect', function() {
         const itemType = $(this).val();
         const selectedIds = getSelectedSubcategoryIds();
+        const reqSeq = ++itemLoadRequestSeq;
         
         console.log('Item Type selected:', itemType, 'Selected subcategories:', selectedIds);
         
@@ -1956,6 +2035,7 @@ $(document).ready(function() {
             method: 'GET',
             dataType: 'json',
             success: function(res) {
+                if (reqSeq !== itemLoadRequestSeq) return;
                 if (res.success) {
                     let totalItemsCount = 0;
                     if (res.data && res.data.length > 0) {
@@ -1973,6 +2053,7 @@ $(document).ready(function() {
                 }
             },
             error: function() {
+                if (reqSeq !== itemLoadRequestSeq) return;
                 $('#itemCheckboxContainer').html('<div class="text-center text-danger py-4">Gagal memuat item dari server</div>');
             }
         });
@@ -2015,15 +2096,12 @@ $(document).ready(function() {
             let globalItemIdx = 0;
             pekerjaanList.forEach(function(pek) {
                 const hasItems = pek.items && pek.items.length > 0;
+                if (!hasItems) return;
                 
                 // Pekerjaan Header Row
                 html += '<tr class="subcat-header-row" data-subcat-id="' + pek.subcategory_id + '">';
                 html += '<td class="text-center">';
-                if (hasItems) {
-                    html += '<input type="checkbox" class="form-check-input subcat-group-check" data-subcat-id="' + pek.subcategory_id + '" title="Pilih Semua Item di Pekerjaan Ini">';
-                } else {
-                    html += '<i class="mdi mdi-minus text-muted" style="font-size: 0.8rem;"></i>';
-                }
+                html += '<input type="checkbox" class="form-check-input subcat-group-check" data-subcat-id="' + pek.subcategory_id + '" title="Pilih Semua Item di Pekerjaan Ini">';
                 html += '</td>';
                 html += '<td colspan="' + (colCount - 1) + '">';
                 html += '<div class="d-flex align-items-center justify-content-between">';
@@ -2031,15 +2109,10 @@ $(document).ready(function() {
                 html += '<i class="mdi mdi-briefcase-outline me-1 text-primary"></i>';
                 html += '<strong>' + escapeHtml(pek.subcat_code) + '. ' + escapeHtml(pek.subcat_name) + '</strong>';
                 html += '</div>';
-                if (hasItems) {
-                    html += '<span class="badge bg-primary bg-opacity-25 text-primary" style="font-size: 0.72rem;">' + pek.items.length + ' item</span>';
-                } else {
-                    html += '<span class="badge bg-secondary bg-opacity-25 text-secondary" style="font-size: 0.7rem;">Tidak ada item ' + itemType + '</span>';
-                }
+                html += '<span class="badge bg-primary bg-opacity-25 text-primary" style="font-size: 0.72rem;">' + pek.items.length + ' item</span>';
                 html += '</div></td></tr>';
                 
-                if (hasItems) {
-                    pek.items.forEach(function(item) {
+                pek.items.forEach(function(item) {
                         const price = item.actual_price || item.unit_price;
                         const ahspCoef = parseFloat(item.ahsp_coefficient) || 0;
                         const sisaQty = parseFloat(item.sisa_qty) || 0;
@@ -2087,7 +2160,6 @@ $(document).ready(function() {
                         }
                         html += '</tr>';
                     });
-                }
             });
             
             html += '</tbody></table>';
@@ -2117,6 +2189,7 @@ $(document).ready(function() {
         let globalItemIdx = 0;
         pekerjaanList.forEach(function(pek) {
             const hasItems = pek.items && pek.items.length > 0;
+            if (!hasItems) return;
             const subcatVol = parseFloat(pek.subcat_volume) || 0;
             const sisaVol = pek.sisa_volume !== undefined ? parseFloat(pek.sisa_volume) : subcatVol;
             const defaultWorkVol = sisaVol > 0 ? sisaVol : subcatVol;
@@ -2126,11 +2199,7 @@ $(document).ready(function() {
             
             html += '<tr class="subcat-header-row" data-subcat-id="' + pek.subcategory_id + '">';
             html += '<td class="text-center">';
-            if (hasItems) {
-                html += '<input type="checkbox" class="form-check-input subcat-group-check" data-subcat-id="' + pek.subcategory_id + '" title="Pilih Semua Item di Pekerjaan Ini">';
-            } else {
-                html += '<i class="mdi mdi-minus text-muted" style="font-size: 0.8rem;"></i>';
-            }
+            html += '<input type="checkbox" class="form-check-input subcat-group-check" data-subcat-id="' + pek.subcategory_id + '" title="Pilih Semua Item di Pekerjaan Ini">';
             html += '</td>';
             html += '<td colspan="' + (colCount - 1) + '">';
             html += '<div class="d-flex align-items-center justify-content-between">';
@@ -2140,15 +2209,10 @@ $(document).ready(function() {
             html += '<span class="badge harian-badge-vol ms-2 font-size-11" title="Volume RAP Pekerjaan">Vol RAP: ' + subcatVol.toLocaleString('id-ID', {maximumFractionDigits: 2}) + ' ' + escapeHtml(subcatUnit) + '</span>';
             html += '<span class="badge ' + (sisaVol > 0 ? 'bg-soft-success text-success' : 'bg-soft-danger text-danger') + ' ms-1 font-size-11" title="Sisa Volume Bersama">Sisa: ' + sisaVol.toLocaleString('id-ID', {maximumFractionDigits: 2}) + ' ' + escapeHtml(subcatUnit) + '</span>';
             html += '</div>';
-            if (hasItems) {
-                html += '<span class="badge bg-primary bg-opacity-25 text-primary" style="font-size: 0.72rem;">' + pek.items.length + ' item</span>';
-            } else {
-                html += '<span class="badge bg-secondary bg-opacity-25 text-secondary" style="font-size: 0.7rem;">Tidak ada item ' + itemType + '</span>';
-            }
+            html += '<span class="badge bg-primary bg-opacity-25 text-primary" style="font-size: 0.72rem;">' + pek.items.length + ' item</span>';
             html += '</div></td></tr>';
             
-            if (hasItems) {
-                pek.items.forEach(function(item) {
+            pek.items.forEach(function(item) {
                     const price = item.actual_price || item.unit_price;
                     const idx = globalItemIdx++;
                     
@@ -2220,7 +2284,6 @@ $(document).ready(function() {
                     
                     html += '</tr>';
                 });
-            }
         });
         
         html += '</tbody></table>';
