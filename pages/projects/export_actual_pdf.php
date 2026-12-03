@@ -218,6 +218,67 @@ foreach ($categories as $cat) {
     ];
 }
 
+// Append neutral "Realisasi Tanpa Pagu RAP" ONLY when unallocated_overbudget.total > 0 (T_proj = 0)
+$unallocOver = $syncedProgress['unallocated_overbudget'] ?? ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0, 'total' => 0.0];
+$unallocWeekly = $syncedProgress['unallocated_weekly'] ?? [];
+if (floatval($unallocOver['total'] ?? 0.0) > 0.004) {
+    $uUpah = floatval($unallocOver['upah'] ?? 0.0);
+    $uMat = floatval($unallocOver['material'] ?? 0.0);
+    $uAlat = floatval($unallocOver['alat'] ?? 0.0);
+    $uTot = floatval($unallocOver['total'] ?? 0.0);
+
+    $uWeeklyMap = [];
+    if ($showWeeklyColumns) {
+        foreach ($weeklyRanges as $week) {
+            $wNum = $week['week_number'];
+            $wVal = floatval($unallocWeekly[$wNum]['total'] ?? 0.0);
+            $uWeeklyMap[$wNum] = $wVal;
+            if (!isset($weeklyGrandTotals[$wNum])) {
+                $weeklyGrandTotals[$wNum] = 0;
+            }
+            $weeklyGrandTotals[$wNum] += $wVal;
+        }
+    }
+
+    $actualData['unallocated_rap'] = [
+        'category' => [
+            'id' => 'unallocated_rap',
+            'code' => '-',
+            'name' => 'REALISASI TANPA PAGU RAP',
+            'sort_order' => 9998
+        ],
+        'subcategories' => [[
+            'id' => 0,
+            'code' => '-',
+            'name' => 'Realisasi Tanpa Pagu RAP',
+            'unit' => 'ls',
+            'display_target_total' => 0.0,
+            'display_rap_total' => 0.0,
+            'display_actual_upah' => $uUpah,
+            'display_actual_material' => $uMat,
+            'display_actual_alat' => $uAlat,
+            'display_actual_total' => $uTot,
+            'display_selisih' => -$uTot,
+            'display_progress' => 0.0,
+            'weekly' => $uWeeklyMap
+        ]],
+        'total_target' => 0.0,
+        'total_rap' => 0.0,
+        'total_upah' => $uUpah,
+        'total_material' => $uMat,
+        'total_alat' => $uAlat,
+        'total_actual' => $uTot,
+        'total_selisih' => -$uTot,
+        'weekly_totals' => $uWeeklyMap
+    ];
+
+    $grandActualUpah += $uUpah;
+    $grandActualMaterial += $uMat;
+    $grandActualAlat += $uAlat;
+    $grandActualTotal += $uTot;
+    $grandSelisih -= $uTot;
+}
+
 // Automatically append "Lain-Lain" category at the bottom if there are approved Non-RAB transactions
 $nonRabTx = getProjectNonRabTransactions($projectId);
 if (!empty($nonRabTx)) {
@@ -606,10 +667,10 @@ if (!empty($nonRabTx)) {
             <?php 
             $grandProgress = $grandRapTotal > 0 ? ($grandActualTotal / $grandRapTotal) * 100 : 0;
             $ppnPct = floatval($project['ppn_percentage'] ?? 11);
-            $ppnTarget = $grandRapTotal * ($ppnPct / 100);
-            $ppnActual = $grandActualTotal * ($ppnPct / 100);
-            $totalTargetWithPpn = $grandRapTotal + $ppnTarget;
-            $totalActualWithPpn = $grandActualTotal + $ppnActual;
+            $ppnTarget = round($grandRapTotal * ($ppnPct / 100), 2);
+            $ppnActual = round($grandActualTotal * ($ppnPct / 100), 2);
+            $totalTargetWithPpn = round($grandRapTotal + $ppnTarget, 2);
+            $totalActualWithPpn = round($grandActualTotal + $ppnActual, 2);
             $totalTargetRounded = ceil($totalTargetWithPpn / 10) * 10;
             $totalActualRounded = ceil($totalActualWithPpn / 10) * 10;
             ?>

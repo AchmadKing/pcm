@@ -238,6 +238,66 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
 .calc-mode-btn:not(.active):hover {
     background-color: #dee2e6;
 }
+#modalLaborCalculator .select2-container {
+    width: 100% !important;
+}
+#modalLaborCalculator .select2-container--default .select2-selection--single {
+    height: 36.5px;
+    border: 1px solid #ced4da;
+    border-radius: 0.25rem;
+    display: flex;
+    align-items: center;
+    background-color: #fff;
+}
+#modalLaborCalculator .select2-container--default .select2-selection--single .select2-selection__rendered {
+    line-height: 34px;
+    padding-left: 0.75rem;
+    padding-right: 2.25rem;
+    color: #495057;
+    font-size: 0.8125rem;
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#modalLaborCalculator .select2-container--default .select2-selection--single .select2-selection__placeholder {
+    color: #74788d;
+}
+#modalLaborCalculator .select2-container--default .select2-selection--single .select2-selection__arrow {
+    height: 34px;
+    right: 6px;
+}
+#modalLaborCalculator .select2-container--default .select2-selection--single .select2-selection__clear {
+    margin-right: 16px;
+    font-size: 1rem;
+    color: #74788d;
+}
+#modalLaborCalculator .select2-container--default.select2-container--disabled .select2-selection--single {
+    background-color: #eff2f7;
+    cursor: not-allowed;
+}
+#modalLaborCalculator .select2-dropdown {
+    z-index: 1065;
+    border-color: #ced4da;
+    box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.12);
+}
+#modalLaborCalculator .select2-search--dropdown {
+    padding: 6px;
+}
+#modalLaborCalculator .select2-search--dropdown .select2-search__field {
+    border: 1px solid #ced4da;
+    border-radius: 0.25rem;
+    padding: 0.35rem 0.6rem;
+    font-size: 0.8125rem;
+    outline: none;
+}
+#modalLaborCalculator .select2-search--dropdown .select2-search__field:focus {
+    border-color: #556ee6;
+}
+#modalLaborCalculator .select2-results__option {
+    font-size: 0.8125rem;
+    padding: 6px 10px;
+}
 </style>
 
 <script>
@@ -289,6 +349,100 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
     var formulaExplain = document.getElementById('calcFormulaExplain');
     var btnReset = document.getElementById('btnResetCalculator');
 
+    // Helper: Escape HTML for safe option rendering
+    function escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    // Helper: Select2 availability & initialization for AHSP / Pekerjaan
+    function hasSelect2() {
+        return !!(window.jQuery && window.jQuery.fn && typeof window.jQuery.fn.select2 === 'function');
+    }
+
+    function destroyAhspSelect2() {
+        if (!hasSelect2()) return;
+        var $el = window.jQuery(ahspSelect);
+        if ($el.data('select2')) {
+            $el.select2('close');
+            $el.select2('destroy');
+        }
+    }
+
+    function initAhspSelect2(placeholderText) {
+        if (!hasSelect2()) return;
+        var $ = window.jQuery;
+        var $el = $(ahspSelect);
+        if ($el.data('select2')) {
+            $el.select2('destroy');
+        }
+        $el.select2({
+            placeholder: placeholderText || '-- Cari / Pilih AHSP --',
+            allowClear: !ahspSelect.disabled,
+            width: '100%',
+            dropdownParent: $('#modalLaborCalculator'),
+            language: {
+                noResults: function() { return 'AHSP / Pekerjaan tidak ditemukan'; },
+                searching: function() { return 'Mencari...'; }
+            },
+            matcher: function(params, data) {
+                if (!params.term || $.trim(params.term) === '') {
+                    return data;
+                }
+                if (typeof data.text === 'undefined') {
+                    return null;
+                }
+                var searchPool = data.text;
+                if (data.element) {
+                    var extra = $(data.element).attr('data-search');
+                    if (extra) searchPool += ' ' + extra;
+                }
+                searchPool = searchPool.toLowerCase();
+                var terms = $.trim(params.term).toLowerCase().split(/\s+/);
+                for (var i = 0; i < terms.length; i++) {
+                    if (searchPool.indexOf(terms[i]) === -1) {
+                        return null;
+                    }
+                }
+                return data;
+            }
+        });
+
+        $el.off('change.calcAhsp').on('change.calcAhsp', function() {
+            handleAhspChange();
+        });
+
+        $el.off('select2:open.calcAhsp').on('select2:open.calcAhsp', function() {
+            setTimeout(function() {
+                var searchInput = modalEl.querySelector('.select2-container--open .select2-search__field');
+                if (searchInput) {
+                    searchInput.setAttribute('placeholder', 'Ketik kode atau nama pekerjaan...');
+                    searchInput.focus();
+                }
+            }, 10);
+        });
+    }
+
+    function handleAhspChange() {
+        var val = ahspSelect.value;
+        if (val === '') {
+            calcState.currentAhsp = null;
+            calcState.currentItems = [];
+            calcState.volume = 0;
+            calcState.volumeUnit = '';
+            itemSelect.innerHTML = '<option value="">-- Pilih Item --</option>';
+            itemSelect.disabled = true;
+            resetCalculator(false);
+            return;
+        }
+        resetCalculator(false);
+        loadAhspItems(parseInt(val, 10));
+    }
+
     // Helper: Number formatter
     function formatDec(num, dec) {
         if (dec === undefined) dec = 2;
@@ -314,10 +468,14 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
         if (fullReset) {
             calcState.selectedItem = null;
             calcState.currentAhsp = null;
+            calcState.currentItems = [];
             calcState.volume = 0;
             calcState.volumeUnit = '';
             calcState.coefficient = 0;
             ahspSelect.value = '';
+            if (hasSelect2() && window.jQuery(ahspSelect).data('select2')) {
+                window.jQuery(ahspSelect).val('').trigger('change.select2');
+            }
             itemSelect.innerHTML = '<option value="">-- Pilih Item --</option>';
             itemSelect.disabled = true;
         } else {
@@ -346,7 +504,7 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
                     var html = '<option value="">-- Pilih Proyek --</option>';
                     res.data.forEach(function(p) {
                         var selected = (calcState.projectId == p.id) ? 'selected' : '';
-                        html += '<option value="' + p.id + '" ' + selected + '>' + p.name + '</option>';
+                        html += '<option value="' + escapeHtml(p.id) + '" ' + selected + '>' + escapeHtml(p.name) + '</option>';
                     });
                     projectSelect.innerHTML = html;
                     if (calcState.projectId) {
@@ -364,33 +522,47 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
         if (!projectId) {
             ahspSelect.innerHTML = '<option value="">-- Pilih AHSP --</option>';
             ahspSelect.disabled = true;
+            initAhspSelect2('-- Pilih Proyek Terlebih Dahulu --');
             return;
         }
 
         ahspSelect.innerHTML = '<option value="">Memuat AHSP...</option>';
         ahspSelect.disabled = true;
+        initAhspSelect2('Memuat AHSP...');
 
         fetch(endpointUrl + '?action=get_ahsps&project_id=' + projectId)
             .then(function(res) { return res.json(); })
             .then(function(res) {
                 if (res.success && res.data && res.data.length > 0) {
                     calcState.ahsps = res.data;
-                    var html = '<option value="">-- Pilih AHSP --</option>';
+                    var html = hasSelect2()
+                        ? '<option value=""></option>'
+                        : '<option value="">-- Pilih AHSP --</option>';
                     res.data.forEach(function(item, idx) {
-                        html += '<option value="' + idx + '">' + item.display_label + '</option>';
+                        var searchMeta = [
+                            item.ahsp_code || '',
+                            item.work_name || '',
+                            item.ahsp_name || '',
+                            item.category_name || ''
+                        ].join(' ');
+                        html += '<option value="' + idx + '" data-search="' + escapeHtml(searchMeta) + '">' + escapeHtml(item.display_label) + '</option>';
                     });
                     ahspSelect.innerHTML = html;
                     ahspSelect.disabled = false;
+                    initAhspSelect2('-- Cari / Pilih AHSP --');
                 } else {
                     calcState.ahsps = [];
                     ahspSelect.innerHTML = '<option value="">(Tidak ada data AHSP pada proyek ini)</option>';
                     ahspSelect.disabled = true;
+                    initAhspSelect2('(Tidak ada data AHSP pada proyek ini)');
                     showAlert('Tidak ada data AHSP yang terhubung dengan RAP pada proyek ini.', 'warning');
                 }
             })
             .catch(function(err) {
                 console.error('Error loading AHSPs:', err);
                 ahspSelect.innerHTML = '<option value="">Gagal memuat AHSP</option>';
+                ahspSelect.disabled = true;
+                initAhspSelect2('Gagal memuat AHSP');
             });
     }
 
@@ -615,6 +787,8 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
     // Event Listeners
     if (modalEl) {
         modalEl.addEventListener('show.bs.modal', function() {
+            resetCalculator(true);
+
             // Check if active project is specified in context or page
             var activeProject = calcState.projectId;
             if (!activeProject) {
@@ -630,10 +804,21 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
                 loadAhsps(activeProject);
             } else {
                 projectContainer.style.display = 'block';
+                ahspSelect.innerHTML = '<option value="">-- Pilih Proyek Terlebih Dahulu --</option>';
+                ahspSelect.disabled = true;
+                initAhspSelect2('-- Pilih Proyek Terlebih Dahulu --');
                 loadProjects();
             }
+        });
 
-            resetCalculator(true);
+        modalEl.addEventListener('shown.bs.modal', function() {
+            if (hasSelect2() && !window.jQuery(ahspSelect).data('select2')) {
+                initAhspSelect2();
+            }
+        });
+
+        modalEl.addEventListener('hidden.bs.modal', function() {
+            destroyAhspSelect2();
         });
 
         projectSelect.addEventListener('change', function() {
@@ -642,15 +827,16 @@ if (empty($calcDefaultProjectId) && isset($_GET['project_id'])) {
             resetCalculator(true);
             if (pId) {
                 loadAhsps(pId);
+            } else {
+                loadAhsps(null);
             }
         });
 
         ahspSelect.addEventListener('change', function() {
-            var val = this.value;
-            resetCalculator(false);
-            if (val !== '') {
-                loadAhspItems(parseInt(val));
+            if (hasSelect2() && window.jQuery(ahspSelect).data('select2')) {
+                return;
             }
+            handleAhspChange();
         });
 
         itemSelect.addEventListener('change', function() {

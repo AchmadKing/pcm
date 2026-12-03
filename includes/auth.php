@@ -483,3 +483,98 @@ function getBaseUrl() {
     
     return $protocol . '://' . $host . $subDir;
 }
+
+// ============================================
+// CSRF PROTECTION FUNCTIONS
+// ============================================
+
+/**
+ * Generate a new cryptographically secure 32-byte hex CSRF token in session
+ * @return string
+ */
+function generateCsrfToken() {
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        @session_start();
+    }
+    $token = bin2hex(random_bytes(32));
+    $_SESSION['csrf_token'] = $token;
+    return $token;
+}
+
+/**
+ * Get current session CSRF token (generating one if not set)
+ * @return string
+ */
+function getCsrfToken() {
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        @session_start();
+    }
+    if (empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+        return generateCsrfToken();
+    }
+    return $_SESSION['csrf_token'];
+}
+
+/**
+ * Verify a provided CSRF token against the session token using constant-time comparison
+ * @param string|null $token
+ * @return bool
+ */
+function verifyCsrfToken($token) {
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        @session_start();
+    }
+    if (!is_string($token) || $token === '') {
+        return false;
+    }
+    $sessionToken = $_SESSION['csrf_token'] ?? '';
+    if (!is_string($sessionToken) || $sessionToken === '') {
+        return false;
+    }
+    return hash_equals($sessionToken, $token);
+}
+
+/**
+ * Render HTML hidden input containing CSRF token
+ * @return string
+ */
+function csrfField() {
+    $token = htmlspecialchars(getCsrfToken(), ENT_QUOTES, 'UTF-8');
+    return '<input type="hidden" name="csrf_token" value="' . $token . '">';
+}
+
+/**
+ * Enforce valid CSRF token on mutating HTTP requests
+ * Accepts token from POST body ('csrf_token') or header ('X-CSRF-Token').
+ *
+ * @param bool $forceJson Force JSON 403 response on failure
+ * @return void
+ */
+function requireCsrfToken($forceJson = false) {
+    $token = $_POST['csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '');
+    if (verifyCsrfToken($token)) {
+        return;
+    }
+
+    $expectsJson = $forceJson
+        || (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest')
+        || (!empty($_SERVER['HTTP_ACCEPT']) && stripos($_SERVER['HTTP_ACCEPT'], 'application/json') !== false);
+
+    $msg = 'Token keamanan (CSRF) tidak valid atau sesi telah kedaluwarsa. Silakan muat ulang halaman dan coba lagi.';
+    if ($expectsJson) {
+        http_response_code(403);
+        header('Content-Type: application/json');
+        echo json_encode(['success' => false, 'message' => $msg]);
+        exit;
+    }
+
+    if (function_exists('setFlash')) {
+        setFlash('error', $msg);
+    } else {
+        $_SESSION['flash'] = ['type' => 'error', 'message' => $msg];
+    }
+    $fallback = (PHP_SAPI !== 'cli' && !empty($_SERVER['HTTP_HOST'])) ? (getBaseUrl() . '/index.php') : '/';
+    $redirect = $_SERVER['HTTP_REFERER'] ?? $fallback;
+    header('Location: ' . $redirect);
+    exit;
+}

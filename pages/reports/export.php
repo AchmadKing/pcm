@@ -107,7 +107,7 @@ if ($format === 'csv') {
         if ($isAllProjects) {
             fputcsv($output, [
                 'No', 'Nama Proyek', 'Status', 'Wilayah', 
-                'Total RAB (Kontrak)', 'Total RAP (Budget)', 'Realisasi (Aktual)', 
+                'Total RAB (Inc. PPN)', 'Total RAP (Inc. PPN)', 'Realisasi (Inc. PPN)', 
                 'Sisa Budget RAP', 'Margin Potensial', '% Pemakaian RAP'
             ], $delimiter);
 
@@ -117,13 +117,15 @@ if ($format === 'csv') {
             foreach ($targetProjects as $proj) {
                 $stats = calculateProjectRealtimeStats($proj['id']);
                 $rab = floatval($stats['total_rab'] ?? 0);
-                $rap = floatval($stats['total_rap'] ?? 0);
+                $rap = floatval($stats['total_rap_inc_ppn_rounded'] ?? 0);
                 
-                // If period filter is active, calculate actual spending within period
+                // If period filter is active, apply project PPN rounding for apple-to-apple comparison
                 if ($startDate || $endDate) {
-                    $actual = getProjectPeriodActualSpending($proj['id'], $startDate, $endDate);
+                    $periodExcl = getProjectPeriodActualSpending($proj['id'], $startDate, $endDate);
+                    $pPpn = floatval($proj['ppn_percentage'] ?? 11);
+                    $actual = ceil(round($periodExcl * (1 + ($pPpn / 100)), 2) / 10) * 10;
                 } else {
-                    $actual = floatval($stats['total_actual'] ?? 0);
+                    $actual = floatval($stats['total_consolidated_actual_inc_ppn_rounded'] ?? 0);
                 }
                 
                 $sisaRap = $rap - $actual;
@@ -195,6 +197,20 @@ if ($format === 'csv') {
                 ], $delimiter);
             }
 
+            $unallocDirect = floatval($stats['unallocated_overbudget']['total'] ?? 0);
+            if ($unallocDirect > 0.004) {
+                fputcsv($output, [
+                    $no++,
+                    '-',
+                    'Realisasi Tanpa Pagu RAP',
+                    '0,00',
+                    '0,00',
+                    number_format($unallocDirect, 2, ',', '.'),
+                    number_format(-$unallocDirect, 2, ',', '.'),
+                    number_format(-$unallocDirect, 2, ',', '.')
+                ], $delimiter);
+            }
+
             fputcsv($output, [
                 'SUBTOTAL DIRECT COST', '', '',
                 number_format($stats['subtotal_rab'] ?? 0, 2, ',', '.'),
@@ -232,13 +248,20 @@ if ($format === 'csv') {
                 number_format($totalNonRabActual, 2, ',', '.')
             ], $delimiter);
 
+            $consExcl = floatval($stats['total_consolidated_actual'] ?? (($stats['total_actual'] ?? 0) + $totalNonRabActual));
+            $consPpn = floatval($stats['total_consolidated_actual_ppn'] ?? 0);
+            $consInc = floatval($stats['total_consolidated_actual_inc_ppn_rounded'] ?? $consExcl);
+            $netMarginInc = floatval($stats['net_project_margin_inc_ppn_rounded'] ?? (($stats['total_rab'] ?? 0) - $consInc));
+
             fputcsv($output, [], $delimiter);
             fputcsv($output, ['3. REKAPITULASI KONSOLIDASI & MARGIN BERSIH PROYEK'], $delimiter);
             fputcsv($output, ['Nilai Kontrak RAB (Inc. PPN)', ':', number_format($stats['total_rab'] ?? 0, 2, ',', '.')], $delimiter);
-            fputcsv($output, ['Realisasi Direct Cost', ':', number_format($stats['total_actual'] ?? 0, 2, ',', '.')], $delimiter);
-            fputcsv($output, ['Realisasi Biaya Lain-Lain', ':', number_format($totalNonRabActual, 2, ',', '.')], $delimiter);
-            fputcsv($output, ['Total Realisasi Proyek (Direct + Biaya Lain-Lain)', ':', number_format($stats['total_consolidated_actual'] ?? (($stats['total_actual'] ?? 0) + $totalNonRabActual), 2, ',', '.')], $delimiter);
-            fputcsv($output, ['Margin Bersih Proyek', ':', number_format($stats['net_project_margin'] ?? (($stats['total_rab'] ?? 0) - ($stats['total_consolidated_actual'] ?? 0)), 2, ',', '.')], $delimiter);
+            fputcsv($output, ['Realisasi Direct Cost (Excl. PPN)', ':', number_format($stats['total_actual'] ?? 0, 2, ',', '.')], $delimiter);
+            fputcsv($output, ['Realisasi Biaya Lain-Lain (Excl. PPN)', ':', number_format($totalNonRabActual, 2, ',', '.')], $delimiter);
+            fputcsv($output, ['Total Realisasi Proyek (Excl. PPN)', ':', number_format($consExcl, 2, ',', '.')], $delimiter);
+            fputcsv($output, ['PPN Realisasi', ':', number_format($consPpn, 2, ',', '.')], $delimiter);
+            fputcsv($output, ['Total Realisasi Proyek (Inc. PPN Dibulatkan)', ':', number_format($consInc, 2, ',', '.')], $delimiter);
+            fputcsv($output, ['Margin Bersih Proyek (Inc. PPN)', ':', number_format($netMarginInc, 2, ',', '.')], $delimiter);
         }
 
     } elseif ($type === 'transactions') {
@@ -263,14 +286,16 @@ if ($format === 'csv') {
 
         $no = 1;
         $totalNominal = 0;
+        $txTypeLabels = ['upah' => 'Upah', 'material' => 'Material', 'alat' => 'Alat', 'non_rab' => 'Lain-lain'];
         foreach ($transactions as $t) {
             $nominal = floatval($t['total_price']);
             $totalNominal += $nominal;
 
-            $isNonRab = (($t['request_type'] ?? '') === 'non_rab');
+            $isNonRab = isRequestItemNonRab($t, $t['request_type'] ?? 'rab');
             $tglTransaksi = !empty($t['request_date']) ? date('d-m-Y', strtotime($t['request_date'])) : date('d-m-Y', strtotime($t['created_at']));
+            $iTypeLabel = $txTypeLabels[strtolower(trim((string)($t['item_type'] ?? '')))] ?? '-';
             $catCode = $isNonRab ? 'LAIN-LAIN' : ($t['subcategory_code'] ?? '-');
-            $catName = $isNonRab ? 'Biaya Lain-Lain' : ($t['subcategory_name'] ?? '-');
+            $catName = $isNonRab ? 'Biaya Lain-Lain' : ($t['subcategory_name'] ?: 'Biaya Langsung (' . $iTypeLabel . ')');
             $qty = floatval($t['quantity'] ?? 0);
             $weekVal = $isNonRab ? 'Non-RAB' : ($t['target_week'] ?? $t['week_number'] ?? '-');
 
@@ -282,7 +307,7 @@ if ($format === 'csv') {
                 $weekVal,
                 $catCode,
                 $catName,
-                $t['item_code'] ?? '-',
+                $t['item_code'] ?: $iTypeLabel,
                 $t['item_name'],
                 $t['unit'] ?: 'ls',
                 formatVolume($qty),

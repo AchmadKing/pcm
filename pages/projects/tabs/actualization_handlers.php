@@ -2,9 +2,10 @@
 /**
  * Tab Actualization POST & AJAX Handlers
  * PCC - Project Cost Control System
- * 
- * Reuses storage mechanisms and attachment handling from pages/requests/actualization.php
- * strictly scoped to current project ($projectId).
+ *
+ * Delegates actualization persistence to unified saveActualizationTransaction()
+ * (CSRF, Unified Lock Order, Direct-Only Upper Bounds, Active FIFO Ledger Lower Bounds,
+ * finfo MIME validation, and allocation cache invalidation).
  */
 
 if (!isset($projectId) || !$projectId) {
@@ -54,26 +55,11 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_actualization_data') {
     // Permission check: creator or approver/admin
     $canEdit = (hasPermission('requests.approve') || hasPermission('projects.edit') || $request['created_by'] == getCurrentUserId());
 
-    // Category totals
-    $itemsByType = dbGetAll("
-        SELECT 
-            COALESCE(pi.category, reqi.item_type, 'other') as item_category,
-            SUM(" . sqlRequestItemTotalExpr('reqi') . ") as total
-        FROM request_items reqi
-        LEFT JOIN project_items pi ON pi.item_code = reqi.item_code AND pi.project_id = ?
-        WHERE reqi.request_id = ?
-        GROUP BY item_category
-    ", [$projectId, $reqId]);
-
-    $totalUpah = 0;
-    $totalMaterial = 0;
-    $totalAlat = 0;
-    foreach ($itemsByType as $row) {
-        $cat = $row['item_category'] ?? '';
-        if ($cat === 'upah') $totalUpah = floatval($row['total']);
-        elseif ($cat === 'material') $totalMaterial = floatval($row['total']);
-        elseif ($cat === 'alat') $totalAlat = floatval($row['total']);
-    }
+    // Authoritative Direct Cost totals per component (strictly excludes Non-RAB!)
+    $directNeed = computeRequestDirectNeedCents(getDB(), intval($projectId), $reqId, (string)($request['request_type'] ?? 'rab'));
+    $totalUpah = round(($directNeed['need_cents']['upah'] ?? 0) / 100, 2);
+    $totalMaterial = round(($directNeed['need_cents']['material'] ?? 0) / 100, 2);
+    $totalAlat = round(($directNeed['need_cents']['alat'] ?? 0) / 100, 2);
 
     // Existing actualization
     $existingActual = dbGetRow("SELECT * FROM request_actuals WHERE request_id = ?", [$reqId]);
@@ -87,10 +73,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_actualization_data') {
         ", [$existingActual['id']]);
 
         $baseUrl = getBaseUrl();
-        $uploadDir = __DIR__ . '/../../../uploads/actuals/';
-
         foreach ($existingAttachments as $att) {
-            $filePath = $uploadDir . $att['filename'];
             $ext = strtolower(pathinfo($att['original_name'] ?: $att['filename'], PATHINFO_EXTENSION));
             $nameWithoutExt = pathinfo($att['original_name'] ?: $att['filename'], PATHINFO_FILENAME);
             $isImg = in_array($att['file_type'], ['image/jpeg', 'image/png', 'image/jpg', 'image/webp']) || in_array($ext, ['jpg', 'jpeg', 'png', 'webp']);
@@ -140,6 +123,8 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_actualization_data') {
 // 2. AJAX POST: Delete single attachment
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete_actual_attachment_tab') {
     header('Content-Type: application/json');
+    requireCsrfToken(true);
+
     $attId = intval($_POST['attachment_id'] ?? 0);
     $reqId = intval($_POST['request_id'] ?? 0);
 
@@ -163,10 +148,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     if ($existingActual) {
         $att = dbGetRow("SELECT * FROM request_actual_attachments WHERE id = ? AND request_actual_id = ?", [$attId, $existingActual['id']]);
         if ($att) {
-            $filepath = __DIR__ . '/../../../uploads/actuals/' . $att['filename'];
-            if (file_exists($filepath)) {
-                @unlink($filepath);
-            }
+            $actualDir = __DIR__ . '/../../../uploads/actuals/';
+            safeUnlinkUploadFile($actualDir . $att['filename'], [$actualDir]);
             dbExecute("DELETE FROM request_actual_attachments WHERE id = ?", [$attId]);
             echo json_encode(['success' => true]);
             exit;
@@ -183,234 +166,82 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     if ($isAjax) {
         header('Content-Type: application/json');
     }
+    requireCsrfToken($isAjax);
 
-    $newlyUploadedFiles = [];
-    $filesToDeleteAfterCommit = [];
-
-    try {
-        $reqId = intval($_POST['request_id'] ?? 0);
-        if (!$reqId) {
-            throw new Exception("ID pengajuan tidak valid.");
-        }
-
-        $request = dbGetRow("
-            SELECT req.* FROM requests req 
-            WHERE req.id = ? AND req.project_id = ? AND req.status = 'approved'
-        ", [$reqId, $projectId]);
-
-        if (!$request) {
-            throw new Exception("Pengajuan tidak ditemukan pada proyek ini atau belum disetujui.");
-        }
-
-        // Permission check
-        if (!hasPermission('requests.approve') && !hasPermission('projects.edit') && $request['created_by'] != getCurrentUserId()) {
-            throw new Exception("Anda tidak memiliki hak akses untuk mengisi laporan aktual ini.");
-        }
-
-        // Calculate limits per category
-        $itemsByType = dbGetAll("
-            SELECT 
-                COALESCE(pi.category, reqi.item_type, 'other') as item_category,
-                SUM(" . sqlRequestItemTotalExpr('reqi') . ") as total
-            FROM request_items reqi
-            LEFT JOIN project_items pi ON pi.item_code = reqi.item_code AND pi.project_id = ?
-            WHERE reqi.request_id = ?
-            GROUP BY item_category
-        ", [$projectId, $reqId]);
-
-        $totalUpah = 0;
-        $totalMaterial = 0;
-        $totalAlat = 0;
-        foreach ($itemsByType as $row) {
-            $cat = $row['item_category'] ?? '';
-            if ($cat === 'upah') $totalUpah = floatval($row['total']);
-            elseif ($cat === 'material') $totalMaterial = floatval($row['total']);
-            elseif ($cat === 'alat') $totalAlat = floatval($row['total']);
-        }
-
-        $remainingUpah = max(0, parseNumber($_POST['remaining_upah'] ?? 0));
-        $remainingMaterial = max(0, parseNumber($_POST['remaining_material'] ?? 0));
-        $remainingAlat = max(0, parseNumber($_POST['remaining_alat'] ?? 0));
-        $notesUpah = trim($_POST['notes_upah'] ?? '');
-        $notesMaterial = trim($_POST['notes_material'] ?? '');
-        $notesAlat = trim($_POST['notes_alat'] ?? '');
-
-        // Validations
-        if ($remainingUpah > $totalUpah) {
-            throw new Exception("Sisa upah (" . formatRupiah($remainingUpah) . ") tidak boleh melebihi total pengajuan upah (" . formatRupiah($totalUpah) . ").");
-        }
-        if ($remainingMaterial > $totalMaterial) {
-            throw new Exception("Sisa material (" . formatRupiah($remainingMaterial) . ") tidak boleh melebihi total pengajuan material (" . formatRupiah($totalMaterial) . ").");
-        }
-        if ($remainingAlat > $totalAlat) {
-            throw new Exception("Sisa alat (" . formatRupiah($remainingAlat) . ") tidak boleh melebihi total pengajuan alat (" . formatRupiah($totalAlat) . ").");
-        }
-
-        $pdo = getDB();
-        $pdo->beginTransaction();
-
-        $existingActual = dbGetRow("SELECT * FROM request_actuals WHERE request_id = ?", [$reqId]);
-
-        if ($existingActual) {
-            dbExecute("
-                UPDATE request_actuals 
-                SET remaining_upah = ?, remaining_material = ?, remaining_alat = ?,
-                    notes_upah = ?, notes_material = ?, notes_alat = ?,
-                    updated_at = NOW()
-                WHERE id = ?
-            ", [$remainingUpah, $remainingMaterial, $remainingAlat, $notesUpah, $notesMaterial, $notesAlat, $existingActual['id']]);
-            $actualId = $existingActual['id'];
-        } else {
-            $actualId = dbInsert("
-                INSERT INTO request_actuals (request_id, remaining_upah, remaining_material, remaining_alat, notes_upah, notes_material, notes_alat, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ", [$reqId, $remainingUpah, $remainingMaterial, $remainingAlat, $notesUpah, $notesMaterial, $notesAlat, getCurrentUserId()]);
-        }
-
-        // Mark request as actualized
-        dbExecute("UPDATE requests SET is_actualized = 1 WHERE id = ? AND project_id = ?", [$reqId, $projectId]);
-
-        // Sync weekly_progress and actual spending for the project
-        syncProjectWeeklyProgress($projectId, true, true);
-
-        $uploadDir = __DIR__ . '/../../../uploads/actuals/';
-        if (!is_dir($uploadDir)) {
-            mkdir($uploadDir, 0755, true);
-        }
-
-        // Handle attachment deletions
-        if (!empty($_POST['delete_attachments'])) {
-            $deleteIds = json_decode($_POST['delete_attachments'], true);
-            if (is_array($deleteIds)) {
-                foreach ($deleteIds as $attId) {
-                    $attId = intval($attId);
-                    $att = dbGetRow("SELECT * FROM request_actual_attachments WHERE id = ? AND request_actual_id = ?", [$attId, $actualId]);
-                    if ($att) {
-                        $filepath = $uploadDir . $att['filename'];
-                        if (file_exists($filepath)) {
-                            $filesToDeleteAfterCommit[] = $filepath;
-                        }
-                        dbExecute("DELETE FROM request_actual_attachments WHERE id = ?", [$attId]);
-                    }
-                }
-            }
-        }
-
-        // Handle existing attachments rename
-        if (!empty($_POST['existing_attachments'])) {
-            $existingAttList = json_decode($_POST['existing_attachments'], true);
-            if (is_array($existingAttList)) {
-                foreach ($existingAttList as $exAtt) {
-                    $attId = intval($exAtt['attachment_id'] ?? 0);
-                    $customName = trim($exAtt['custom_name'] ?? '');
-                    if ($attId > 0 && !empty($customName)) {
-                        $att = dbGetRow("SELECT * FROM request_actual_attachments WHERE id = ? AND request_actual_id = ?", [$attId, $actualId]);
-                        if ($att) {
-                            $origExt = strtolower(pathinfo($att['original_name'] ?: $att['filename'], PATHINFO_EXTENSION));
-                            $customName = preg_replace('/[\\\\\/:\*\?"<>\|]/', '_', $customName);
-                            $customExt = strtolower(pathinfo($customName, PATHINFO_EXTENSION));
-                            if ($customExt !== $origExt && !empty($origExt)) {
-                                $finalName = $customName . '.' . $origExt;
-                            } else {
-                                $finalName = $customName;
-                            }
-                            dbExecute("UPDATE request_actual_attachments SET original_name = ? WHERE id = ?", [$finalName, $attId]);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Handle new file uploads
-        if (!empty($_FILES['attachments']['name'][0])) {
-            $allowedTypes = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp', 'application/pdf'];
-            $allowedExts = ['jpeg', 'jpg', 'png', 'webp', 'pdf'];
-            $maxSize = 5 * 1024 * 1024; // 5MB
-
-            foreach ($_FILES['attachments']['tmp_name'] as $key => $tmpName) {
-                if ($_FILES['attachments']['error'][$key] !== UPLOAD_ERR_OK) continue;
-
-                $fileType = $_FILES['attachments']['type'][$key];
-                $fileSize = $_FILES['attachments']['size'][$key];
-                $rawOriginalName = $_FILES['attachments']['name'][$key];
-                $origExt = strtolower(pathinfo($rawOriginalName, PATHINFO_EXTENSION));
-
-                if (!in_array($origExt, $allowedExts)) continue;
-                if (!in_array($fileType, $allowedTypes)) {
-                    if (function_exists('mime_content_type')) {
-                        $detectedMime = mime_content_type($tmpName);
-                        if (!in_array($detectedMime, $allowedTypes)) continue;
-                        $fileType = $detectedMime;
-                    }
-                }
-                if ($fileSize > $maxSize) continue;
-
-                $customName = isset($_POST['attachment_names'][$key]) ? trim($_POST['attachment_names'][$key]) : '';
-                if (!empty($customName)) {
-                    $customName = preg_replace('/[\\\\\/:\*\?"<>\|]/', '_', $customName);
-                    $customExt = strtolower(pathinfo($customName, PATHINFO_EXTENSION));
-                    if ($customExt !== $origExt && !empty($origExt)) {
-                        $finalOriginalName = $customName . '.' . $origExt;
-                    } else {
-                        $finalOriginalName = $customName;
-                    }
-                } else {
-                    $finalOriginalName = $rawOriginalName;
-                }
-
-                $filename = 'actual_' . $reqId . '_' . time() . '_' . $key . '_' . bin2hex(random_bytes(4)) . '.' . $origExt;
-                $filepath = $uploadDir . $filename;
-
-                if (move_uploaded_file($tmpName, $filepath)) {
-                    $newlyUploadedFiles[] = $filepath;
-                    dbInsert("
-                        INSERT INTO request_actual_attachments (request_actual_id, filename, original_name, file_type, file_size)
-                        VALUES (?, ?, ?, ?, ?)
-                    ", [$actualId, $filename, $finalOriginalName, $fileType, $fileSize]);
-                }
-            }
-        }
-
-        $pdo->commit();
-
-        // Safe cleanup of staged deleted files after commit
-        foreach ($filesToDeleteAfterCommit as $delFile) {
-            if (file_exists($delFile)) {
-                @unlink($delFile);
-            }
-        }
-
+    $reqId = intval($_POST['request_id'] ?? 0);
+    if (!$reqId) {
+        $msg = 'ID pengajuan tidak valid.';
         if ($isAjax) {
-            echo json_encode([
-                'success' => true,
-                'message' => 'Laporan aktualisasi pengajuan ' . sanitize($request['request_number']) . ' berhasil disimpan!'
-            ]);
+            echo json_encode(['success' => false, 'message' => $msg]);
             exit;
         }
-
-        setFlash('success', 'Laporan aktualisasi pengajuan ' . sanitize($request['request_number']) . ' berhasil disimpan!');
-        header("Location: view.php?id={$projectId}&tab=actualization");
-        exit;
-
-    } catch (Exception $e) {
-        if (isset($pdo) && $pdo->inTransaction()) {
-            $pdo->rollBack();
-        }
-
-        // Clean up newly uploaded files on rollback
-        foreach ($newlyUploadedFiles as $f) {
-            if (file_exists($f)) {
-                @unlink($f);
-            }
-        }
-
-        if ($isAjax) {
-            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
-            exit;
-        }
-
-        setFlash('error', 'Gagal menyimpan laporan aktual: ' . $e->getMessage());
+        setFlash('error', $msg);
         header("Location: view.php?id={$projectId}&tab=actualization");
         exit;
     }
+
+    $request = dbGetRow("
+        SELECT req.* FROM requests req 
+        WHERE req.id = ? AND req.project_id = ? AND req.status = 'approved'
+    ", [$reqId, $projectId]);
+
+    if (!$request) {
+        $msg = 'Pengajuan tidak ditemukan pada proyek ini atau belum disetujui.';
+        if ($isAjax) {
+            echo json_encode(['success' => false, 'message' => $msg]);
+            exit;
+        }
+        setFlash('error', $msg);
+        header("Location: view.php?id={$projectId}&tab=actualization");
+        exit;
+    }
+
+    if (!hasPermission('requests.approve') && !hasPermission('projects.edit') && $request['created_by'] != getCurrentUserId()) {
+        $msg = 'Anda tidak memiliki hak akses untuk mengisi laporan aktual ini.';
+        if ($isAjax) {
+            echo json_encode(['success' => false, 'message' => $msg]);
+            exit;
+        }
+        setFlash('error', $msg);
+        header("Location: view.php?id={$projectId}&tab=actualization");
+        exit;
+    }
+
+    $res = saveActualizationTransaction(
+        $reqId,
+        [
+            'expected_project_id' => $projectId,
+            'remaining_upah' => $_POST['remaining_upah'] ?? 0,
+            'remaining_material' => $_POST['remaining_material'] ?? 0,
+            'remaining_alat' => $_POST['remaining_alat'] ?? 0,
+            'notes_upah' => $_POST['notes_upah'] ?? '',
+            'notes_material' => $_POST['notes_material'] ?? '',
+            'notes_alat' => $_POST['notes_alat'] ?? '',
+            'deleted_attachment_ids' => $_POST['delete_attachments'] ?? [],
+            'existing_attachments' => $_POST['existing_attachments'] ?? [],
+            'attachment_custom_names' => $_POST['attachment_names'] ?? [],
+        ],
+        $_FILES['attachments'] ?? null,
+        (int)getCurrentUserId()
+    );
+
+    if (!empty($res['success'])) {
+        $okMsg = 'Laporan aktualisasi pengajuan ' . sanitize($request['request_number']) . ' berhasil disimpan!';
+        if ($isAjax) {
+            echo json_encode(['success' => true, 'message' => $okMsg]);
+            exit;
+        }
+        setFlash('success', $okMsg);
+        header("Location: view.php?id={$projectId}&tab=actualization");
+        exit;
+    }
+
+    $errMsg = $res['message'] ?? 'Gagal menyimpan laporan aktual.';
+    if ($isAjax) {
+        echo json_encode(['success' => false, 'message' => $errMsg]);
+        exit;
+    }
+    setFlash('error', 'Gagal menyimpan laporan aktual: ' . $errMsg);
+    header("Location: view.php?id={$projectId}&tab=actualization");
+    exit;
 }

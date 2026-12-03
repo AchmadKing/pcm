@@ -242,6 +242,77 @@ foreach ($categories as $cat) {
     ];
 }
 
+// Automatically append neutral "Realisasi Tanpa Pagu RAP" ONLY when unallocated_overbudget.total > 0 (T_proj = 0)
+$unallocatedOverbudget = $syncedProgress['unallocated_overbudget'] ?? ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0, 'total' => 0.0];
+$unallocatedWeekly = $syncedProgress['unallocated_weekly'] ?? [];
+if (floatval($unallocatedOverbudget['total'] ?? 0.0) > 0.004) {
+    $unallocUpah = floatval($unallocatedOverbudget['upah'] ?? 0.0);
+    $unallocMat = floatval($unallocatedOverbudget['material'] ?? 0.0);
+    $unallocAlat = floatval($unallocatedOverbudget['alat'] ?? 0.0);
+    $unallocTotal = floatval($unallocatedOverbudget['total'] ?? 0.0);
+
+    $unallocWeeklyFormatted = [];
+    if ($showWeeklyColumns) {
+        foreach ($weeklyRanges as $week) {
+            $wNum = $week['week_number'];
+            $uw = $unallocatedWeekly[$wNum] ?? ['total' => 0.0, 'upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
+            $unallocWeeklyFormatted[$wNum] = [
+                'total' => floatval($uw['total'] ?? 0.0),
+                'upah' => floatval($uw['upah'] ?? 0.0),
+                'material' => floatval($uw['material'] ?? 0.0),
+                'alat' => floatval($uw['alat'] ?? 0.0),
+            ];
+        }
+    }
+
+    $actualData['unallocated_rap'] = [
+        'category' => [
+            'id' => 'unallocated_rap',
+            'code' => '-',
+            'name' => 'REALISASI TANPA PAGU RAP',
+            'sort_order' => 9998
+        ],
+        'is_unallocated_rap' => true,
+        'subcategories' => [[
+            'id' => 0,
+            'code' => '-',
+            'name' => 'Realisasi Tanpa Pagu RAP',
+            'unit' => 'ls',
+            'target_total' => 0.0,
+            'target_upah' => 0.0,
+            'target_material' => 0.0,
+            'target_alat' => 0.0,
+            'rap_total' => 0.0,
+            'rap_upah' => 0.0,
+            'rap_material' => 0.0,
+            'rap_alat' => 0.0,
+            'actual_total' => $unallocTotal,
+            'actual_upah' => $unallocUpah,
+            'actual_material' => $unallocMat,
+            'actual_alat' => $unallocAlat,
+            'selisih' => -$unallocTotal,
+            'progress' => 0.0,
+            'weekly' => $unallocWeeklyFormatted
+        ]],
+        'target_total' => 0.0,
+        'target_upah' => 0.0,
+        'target_material' => 0.0,
+        'target_alat' => 0.0,
+        'rap_total' => 0.0,
+        'actual_total' => $unallocTotal,
+        'rap_upah' => 0.0,
+        'rap_material' => 0.0,
+        'rap_alat' => 0.0,
+        'actual_upah' => $unallocUpah,
+        'actual_material' => $unallocMat,
+        'actual_alat' => $unallocAlat,
+        'selisih' => -$unallocTotal,
+        'progress' => 0.0,
+        'subcat_count' => 0,
+        'weekly_totals' => $unallocWeeklyFormatted
+    ];
+}
+
 // Automatically append "Lain-Lain" category at the bottom if there are approved Non-RAB transactions
 if (!empty($nonRabTransactions)) {
     // Determine category code (next letter after last category)
@@ -1004,11 +1075,11 @@ $lastStickyRight = 1220; // Total width of sticky area
             $grandProgressClass = $overallDisplayProgress > 100 ? 'bg-danger' : ($overallDisplayProgress >= 75 ? 'bg-warning' : 'bg-success');
             $grandSelisihClass = $grandDisplayDiff < 0 ? 'text-danger' : 'text-success';
             
-            // PPN & Rounding
-            $ppnTarget = $grandDisplayTarget * ($ppnPercentage / 100);
-            $ppnActual = $grandDisplayActual * ($ppnPercentage / 100);
-            $totalTargetWithPpn = $grandDisplayTarget + $ppnTarget;
-            $totalActualWithPpn = $grandDisplayActual + $ppnActual;
+            // PPN & Rounding (aligned with computeProjectFinancialSummary() round-before-ceil precision)
+            $ppnTarget = round($grandDisplayTarget * ($ppnPercentage / 100), 2);
+            $ppnActual = round($grandDisplayActual * ($ppnPercentage / 100), 2);
+            $totalTargetWithPpn = round($grandDisplayTarget + $ppnTarget, 2);
+            $totalActualWithPpn = round($grandDisplayActual + $ppnActual, 2);
             $totalTargetRounded = ceil($totalTargetWithPpn / 10) * 10;
             $totalActualRounded = ceil($totalActualWithPpn / 10) * 10;
             $diffWithPpn = $totalTargetWithPpn - $totalActualWithPpn;
@@ -1363,28 +1434,27 @@ function renderRequestDetail(index) {
     
     var items = req.items || [];
     var totalItems = 0;
+    var typeLabelMap = {upah: 'Upah', material: 'Material', alat: 'Alat', non_rab: 'Lain-lain'};
     for (var i = 0; i < items.length; i++) {
         var it = items[i];
         var tp = parseFloat(it.total_price) || 0;
         totalItems += tp;
-        var coeff = parseFloat(it.coefficient) || 0;
-        var coeffDisplay = '';
-        if ((it.item_type || '') === 'upah' && coeff > 0) {
-            coeffDisplay = formatNumberJs(coeff / 6, 0) + ' org<br><small class="text-muted">× 6 = ' + formatNumberJs(coeff, 2) + '</small>';
-        } else {
-            coeffDisplay = formatNumberJs(coeff, 4);
-        }
+        var qtyVal = (it.quantity !== undefined && it.quantity !== null && it.quantity !== '')
+            ? (parseFloat(it.quantity) || 0)
+            : (parseFloat(it.coefficient) || 0);
+        var qtyDisplay = formatNumberJs(qtyVal, (Math.floor(qtyVal) === qtyVal) ? 0 : 4);
         
         var itemDesc = escapeHtml(it.item_name || '-');
         if (it.notes) {
             itemDesc += '<br><small class="text-muted">' + escapeHtml(it.notes) + '</small>';
         }
+        var codeLabel = it.subcategory_code || it.item_code || typeLabelMap[(it.item_type || '').toLowerCase()] || '-';
         
         html += '<tr>';
-        html += '<td><code>' + escapeHtml(it.subcategory_code || it.item_code || '-') + '</code></td>';
+        html += '<td><code>' + escapeHtml(codeLabel) + '</code></td>';
         html += '<td>' + itemDesc + '</td>';
         html += '<td>' + escapeHtml(it.unit || '-') + '</td>';
-        html += '<td class="text-end">' + coeffDisplay + '</td>';
+        html += '<td class="text-end">' + qtyDisplay + '</td>';
         html += '<td class="text-end">' + formatRupiahJs(parseFloat(it.unit_price) || 0) + '</td>';
         html += '<td class="text-end"><strong>' + formatRupiahJs(tp) + '</strong></td>';
         html += '</tr>';
@@ -1407,8 +1477,9 @@ function renderRequestDetail(index) {
         var remMaterial = parseFloat(act.remaining_material) || 0;
         var remAlat = parseFloat(act.remaining_alat) || 0;
         var totalRemaining = remUpah + remMaterial + remAlat;
-        var reqTotal = parseFloat(req.total_amount) || 0;
-        var totalAktual = reqTotal - totalRemaining;
+        var directCatTotal = (parseFloat(catTotals.upah) || 0) + (parseFloat(catTotals.material) || 0) + (parseFloat(catTotals.alat) || 0);
+        var reqTotal = directCatTotal > 0 ? directCatTotal : (parseFloat(req.total_amount) || 0);
+        var totalAktual = Math.max(0, reqTotal - totalRemaining);
         
         html += '<div class="card border-success mb-3">';
         html += '<div class="card-header bg-success text-white py-2">';

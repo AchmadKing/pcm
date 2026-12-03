@@ -19,6 +19,7 @@ if (!hasPermission('requests.view') && !hasPermission('requests.approve')) {
 
 // Handle Delete Request
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete_request') {
+    requireCsrfToken();
     if (!hasPermission('requests.delete')) {
         setFlash('error', 'Anda tidak memiliki hak akses untuk menghapus pengajuan!');
         header('Location: index.php');
@@ -33,8 +34,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             header('Location: index.php');
             exit;
         }
-        deleteRequest($reqId);
-        setFlash('success', 'Pengajuan ' . ($req['request_number'] ?: 'REQ-' . $req['id']) . ' berhasil dihapus.');
+        $delOk = deleteRequest($reqId);
+        if ($delOk) {
+            setFlash('success', 'Pengajuan ' . ($req['request_number'] ?: 'REQ-' . $req['id']) . ' berhasil dihapus.');
+        } else {
+            setFlash('error', $GLOBALS['last_delete_request_error'] ?? 'Gagal menghapus pengajuan.');
+        }
     } else {
         setFlash('error', 'Pengajuan tidak ditemukan.');
     }
@@ -161,10 +166,11 @@ if ($reqViewMode === 'all') {
                         <button type="button" class="btn btn-outline-primary btn-sm me-1" data-bs-toggle="modal" data-bs-target="#modalLaborCalculator">
                             <i class="mdi mdi-calculator"></i> Kalkulator Tenaga Kerja
                         </button>
-                        <?php if (!hasPermission('requests.approve')): ?>
-                        <a href="create.php?return_url=<?= urlencode($_SERVER['REQUEST_URI'] ?? 'index.php') ?>" class="btn btn-primary btn-sm">
+                        <?php if (!hasPermission('requests.approve') && hasPermission('requests.create')): ?>
+                        <button type="button" class="btn btn-primary btn-sm"
+                                onclick="openRequestModeModal(<?= intval($projectFilter ?: 0) ?>, <?= htmlspecialchars(json_encode($_SERVER['REQUEST_URI'] ?? 'index.php'), ENT_QUOTES, 'UTF-8') ?>)">
                             <i class="mdi mdi-plus"></i> Buat Pengajuan Baru
-                        </a>
+                        </button>
                         <?php endif; ?>
                     </div>
                 </form>
@@ -258,8 +264,11 @@ if ($reqViewMode === 'all') {
                 <?php if (empty($requests)): ?>
                 <div class="text-center py-4">
                     <p class="text-muted">Belum ada pengajuan.</p>
-                    <?php if (!hasPermission('requests.approve')): ?>
-                    <a href="create.php" class="btn btn-primary">Buat Pengajuan Baru</a>
+                    <?php if (!hasPermission('requests.approve') && hasPermission('requests.create')): ?>
+                    <button type="button" class="btn btn-primary"
+                            onclick="openRequestModeModal(<?= intval($projectFilter ?: 0) ?>, <?= htmlspecialchars(json_encode($_SERVER['REQUEST_URI'] ?? 'index.php'), ENT_QUOTES, 'UTF-8') ?>)">
+                        Buat Pengajuan Baru
+                    </button>
                     <?php endif; ?>
                 </div>
                 <?php endif; ?>
@@ -268,6 +277,7 @@ if ($reqViewMode === 'all') {
     </div>
 </div>
 
+<?php require_once __DIR__ . '/partials/modal_request_mode.php'; ?>
 <?php require_once __DIR__ . '/partials/modal_labor_calculator.php'; ?>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>
@@ -290,6 +300,12 @@ function confirmDeleteRequest(reqId, reqNumber) {
         idInput.name = 'request_id';
         idInput.value = reqId;
         form.appendChild(idInput);
+
+        var csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden';
+        csrfInput.name = 'csrf_token';
+        csrfInput.value = <?= json_encode(getCsrfToken()) ?>;
+        form.appendChild(csrfInput);
         
         document.body.appendChild(form);
         form.submit();

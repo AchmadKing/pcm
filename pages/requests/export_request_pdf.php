@@ -58,12 +58,22 @@ $items = dbGetAll("
     FROM request_items reqi
     LEFT JOIN rab_subcategories rs ON reqi.subcategory_id = rs.id
     WHERE reqi.request_id = ?
-    ORDER BY rs.code, reqi.item_name
+    ORDER BY CASE WHEN reqi.subcategory_id IS NULL THEN 1 ELSE 0 END, rs.code, reqi.id ASC
 ", [$requestId]);
 
+$reqTypeStr = (string)($request['request_type'] ?? 'rab');
+$hasDetailDirect = false;
+$hasAnyDirect = false;
 $totalAmount = 0;
 foreach ($items as $it) {
     $totalAmount += getRequestItemTotal($it);
+    $sc = classifyRequestItem($it, $reqTypeStr);
+    if ($sc === 'detail_rap') {
+        $hasDetailDirect = true;
+        $hasAnyDirect = true;
+    } elseif ($sc === 'global_rap') {
+        $hasAnyDirect = true;
+    }
 }
 
 // Fetch attachments if requested
@@ -511,8 +521,8 @@ $baseUrl = getBaseUrl();
                 <td class="label">Metode / Jenis</td>
                 <td class="colon">:</td>
                 <td>
-                    <?= $isNonRab ? 'Biaya Lain-Lain (Non-RAB)' : ($isMixed ? 'RAB + Non-RAB' : 'Direct Cost (RAB/RAP)') ?>
-                    <?php if (!$isNonRab): ?>
+                    <?= !$hasAnyDirect ? 'Biaya Lain-Lain (Non-RAB)' : ($isMixed ? 'RAB + Non-RAB' : 'Direct Cost (RAB/RAP)') ?>
+                    <?php if ($hasDetailDirect): ?>
                         - <strong><?= strtoupper(htmlspecialchars($request['work_type'] ?? 'borongan')) ?></strong>
                     <?php endif; ?>
                 </td>
@@ -578,7 +588,7 @@ $baseUrl = getBaseUrl();
     </div>
     <?php endif; ?>
 
-    <?php if (($request['work_type'] ?? 'borongan') === 'harian'): ?>
+    <?php if ($hasDetailDirect && ($request['work_type'] ?? 'borongan') === 'harian'): ?>
     <!-- HARIAN ITEMS TABLE -->
     <table class="items-table">
         <thead>
@@ -636,7 +646,7 @@ $baseUrl = getBaseUrl();
         <thead>
             <tr>
                 <th width="40">No</th>
-                <th width="100">Kode</th>
+                <th width="100">Kode / Tipe</th>
                 <th>Uraian Pekerjaan / Item</th>
                 <th width="60">Satuan</th>
                 <th width="100" class="text-end">Volume</th>
@@ -647,11 +657,22 @@ $baseUrl = getBaseUrl();
         <tbody>
             <?php 
             $i = 1;
+            $pdfTypeLabels = [
+                'upah' => 'Upah',
+                'material' => 'Material',
+                'alat' => 'Alat',
+                'non_rab' => 'Lain-lain',
+            ];
             foreach ($items as $item): 
+                $codeOrType = $item['code'] ?? ($item['item_code'] ?: '');
+                if ($codeOrType === '' || $codeOrType === null) {
+                    $itLow = strtolower(trim((string)($item['item_type'] ?? '')));
+                    $codeOrType = $pdfTypeLabels[$itLow] ?? '-';
+                }
             ?>
             <tr>
                 <td class="text-center"><?= $i++ ?></td>
-                <td><code><?= htmlspecialchars($item['code'] ?? ($item['item_code'] ?: '-')) ?></code></td>
+                <td class="text-center"><code><?= htmlspecialchars($codeOrType) ?></code></td>
                 <td>
                     <?= htmlspecialchars($item['item_name']) ?>
                     <?php if (!empty($item['subcategory_name'])): ?>

@@ -17,11 +17,13 @@ $isAdmin = hasPermission('projects.edit');
 $canApproveGlobal = hasPermission('requests.approve');
 
 // 1. Fetch Pending Requests for this project
+$detailScopeSql = sqlAllocationScopeExpr('r', 'reqi_d');
 $pendingRequestsList = dbGetAll("
     SELECT r.*, u.full_name as created_by_name,
            upm.full_name as pm_approved_by_name, upm.role as pm_approved_by_role,
            ua.full_name as approved_by_name, ua.role as approved_by_role,
-           (SELECT COALESCE(SUM(" . sqlRequestItemTotalExpr('reqi') . "), 0) FROM request_items reqi WHERE reqi.request_id = r.id) as total_amount
+           (SELECT COALESCE(SUM(" . sqlRequestItemTotalExpr('reqi') . "), 0) FROM request_items reqi WHERE reqi.request_id = r.id) as total_amount,
+           EXISTS(SELECT 1 FROM request_items reqi_d WHERE reqi_d.request_id = r.id AND ({$detailScopeSql}) = 'detail_rap') as has_detail_rap
     FROM requests r
     LEFT JOIN users u ON r.created_by = u.id
     LEFT JOIN users upm ON r.pm_approved_by = upm.id
@@ -44,9 +46,12 @@ $completedRequestsList = dbGetAll("
     ORDER BY r.created_at DESC
 ", [$projectId]);
 
-// 3. Sisa Dana Lapangan Unconsumed
+// 3. Sisa Dana Lapangan Unconsumed (per component + total)
 $sisaData = dbGetRow("
     SELECT 
+        COALESCE(SUM(GREATEST(ra.remaining_upah - ra.consumed_upah, 0)), 0) as avail_upah,
+        COALESCE(SUM(GREATEST(ra.remaining_material - ra.consumed_material, 0)), 0) as avail_material,
+        COALESCE(SUM(GREATEST(ra.remaining_alat - ra.consumed_alat, 0)), 0) as avail_alat,
         COALESCE(SUM(
             GREATEST(ra.remaining_upah - ra.consumed_upah, 0) +
             GREATEST(ra.remaining_material - ra.consumed_material, 0) +
@@ -62,8 +67,12 @@ $availableSisaLapangan = floatval($sisaData['total_sisa'] ?? 0);
 $selectedReqId = intval($_GET['req_id'] ?? 0);
 $selectedRequest = null;
 $selectedItems = [];
+$selectedAttachments = [];
 $selectedPekerjaan = [];
 $harianSubcatStats = [];
+$quickRatios = [];
+$fifoProjection = null;
+$projectFinSummary = null;
 $nonRabCategories = getNonRabCategories();
 
 if ($selectedReqId > 0) {
@@ -82,6 +91,9 @@ if ($selectedReqId > 0) {
 
     if ($selectedRequest) {
         $isNonRabRequest = ($selectedRequest['request_type'] ?? 'rab') === 'non_rab';
+        $selectedAttachments = dbGetAll("SELECT * FROM request_attachments WHERE request_id = ? ORDER BY uploaded_at ASC, id ASC", [$selectedReqId]);
+        $fifoProjection = computeRequestFifoProjection(intval($projectId), $selectedReqId);
+        $projectFinSummary = computeProjectFinancialSummary(intval($projectId));
 
         if ($isNonRabRequest) {
             $selectedItems = dbGetAll("
@@ -91,7 +103,7 @@ if ($selectedReqId > 0) {
                 ORDER BY reqi.id ASC
             ", [$selectedReqId]);
         } else {
-            // Direct Cost (RAB/RAP) with RAP benchmark queries
+            // Direct Cost (Detail & Global) + Mixed with RAP benchmark queries
             $selectedItems = dbGetAll("
                 SELECT reqi.*, rs.code, rs.name as subcategory_name,
                     (SELECT d2.coefficient FROM project_ahsp_details_rap d2 
@@ -135,8 +147,10 @@ if ($selectedReqId > 0) {
                 LEFT JOIN rap_items rap ON rap.subcategory_id = rs.id
                 JOIN requests req ON reqi.request_id = req.id
                 WHERE reqi.request_id = ?
-                ORDER BY rs.code, reqi.item_name
+                ORDER BY CASE WHEN reqi.subcategory_id IS NULL THEN 1 ELSE 0 END, rs.code, reqi.id ASC
             ", [$projectId, $projectId, $projectId, $selectedReqId]);
+
+            $quickRatios = getProjectQuickConsumptionRatios(intval($projectId), ['pending', 'pm_approved', 'approved'], $selectedReqId);
 
             // Distinct subcategories
             $reqItemsForPekerjaan = dbGetAll("SELECT subcat_details, subcategory_id FROM request_items WHERE request_id = ?", [$selectedReqId]);
@@ -145,7 +159,9 @@ if ($selectedReqId > 0) {
                 $sd = json_decode($ri['subcat_details'] ?? '', true);
                 if (!empty($sd) && is_array($sd)) {
                     foreach ($sd as $detail) {
-                        $allSubcatIds[intval($detail['subcategory_id'])] = true;
+                        if (!empty($detail['subcategory_id'])) {
+                            $allSubcatIds[intval($detail['subcategory_id'])] = true;
+                        }
                     }
                 } elseif (!empty($ri['subcategory_id'])) {
                     $allSubcatIds[intval($ri['subcategory_id'])] = true;
@@ -163,7 +179,7 @@ if ($selectedReqId > 0) {
                 ", $ids);
             }
 
-            // Harian benchmark
+            // Harian benchmark (synced with Quick consumption ratios)
             if (($selectedRequest['work_type'] ?? 'borongan') === 'harian') {
                 foreach ($selectedItems as $si) {
                     $subId = intval($si['subcategory_id'] ?? 0);
@@ -247,8 +263,10 @@ if ($selectedReqId > 0) {
                         ) t
                     ", [$subId, $selectedReqId]);
                     $usedHarianVol = floatval($harianUsedRow['used_vol'] ?? 0);
+                    $quickRatioEff = floatval($quickRatios[$subId][$iType]['eff'] ?? 0.0);
+                    $quickUsedVol = $subcatVol * $quickRatioEff;
 
-                    $remainingVol = max(0, $subcatVol - $maxBoronganVol - $usedHarianVol - $thisReqWorkVol);
+                    $remainingVol = max(0, $subcatVol - $maxBoronganVol - $usedHarianVol - $quickUsedVol - $thisReqWorkVol);
 
                     $diff = $rapTotalCost - $subcatTotalLapangan;
                     $pct = $rapTotalCost > 0 ? ($diff / $rapTotalCost) * 100 : 0;
@@ -320,10 +338,12 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <span class="badge bg-secondary-subtle text-secondary font-size-10">RAB</span>
                             <?php endif; ?>
 
-                            <?php if ($workType === 'harian'): ?>
-                            <span class="badge bg-warning-subtle text-warning font-size-10">Harian</span>
-                            <?php else: ?>
-                            <span class="badge bg-info-subtle text-info font-size-10">Borongan</span>
+                            <?php if (!empty($pReq['has_detail_rap'])): ?>
+                                <?php if ($workType === 'harian'): ?>
+                                <span class="badge bg-warning-subtle text-warning font-size-10">Harian</span>
+                                <?php else: ?>
+                                <span class="badge bg-info-subtle text-info font-size-10">Borongan</span>
+                                <?php endif; ?>
                             <?php endif; ?>
                             
                             <span class="badge bg-light text-dark font-size-10">Mgg <?= $pReq['target_week'] ?? $pReq['week_number'] ?? '-' ?></span>
@@ -350,16 +370,25 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
         <?php if ($selectedRequest): 
             $isNonRab = ($selectedRequest['request_type'] ?? 'rab') === 'non_rab';
             $isMixed = ($selectedRequest['request_type'] ?? 'rab') === 'mixed';
+            $reqTypeStr = (string)($selectedRequest['request_type'] ?? 'rab');
             $canApproveThis = canApproveRequest($selectedRequest);
-            $directItems = [];
+            $detailDirectItems = [];
+            $globalDirectItems = [];
             $nonRabItems = [];
             foreach ($selectedItems as $it) {
-                if (!empty($it['subcategory_id']) || !empty($it['subcat_details'])) {
-                    $directItems[] = $it;
+                $scope = classifyRequestItem($it, $reqTypeStr);
+                if ($scope === 'detail_rap') {
+                    $detailDirectItems[] = $it;
+                } elseif ($scope === 'global_rap') {
+                    $globalDirectItems[] = $it;
                 } else {
                     $nonRabItems[] = $it;
                 }
             }
+            $hasDetailDirect = !empty($detailDirectItems);
+            $hasGlobalDirect = !empty($globalDirectItems);
+            $hasAnyDirect = $hasDetailDirect || $hasGlobalDirect;
+            $directItems = $detailDirectItems;
         ?>
         <!-- STATE B: DETAIL PENGAJUAN PENDING TERPILIH -->
         <div class="card shadow-sm mb-0">
@@ -398,8 +427,10 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                         <span class="badge bg-primary">RAB + Non-RAB</span>
                         <?php elseif ($isNonRab): ?>
                         <span class="badge text-white" style="background-color: #6f42c1;">Biaya Lain-Lain</span>
-                        <?php else: ?>
+                        <?php elseif ($hasDetailDirect): ?>
                         <span class="badge bg-secondary"><?= strtoupper($selectedRequest['work_type'] ?? 'borongan') ?></span>
+                        <?php else: ?>
+                        <span class="badge bg-primary">Direct Cost (RAP)</span>
                         <?php endif; ?>
                     </div>
                     <?php if (!empty($selectedRequest['description'])): ?>
@@ -434,8 +465,8 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <span class="badge bg-success font-size-12 ms-1"><?= formatRupiah($availableSisaLapangan) ?></span>
                         </div>
                         <small class="text-muted">
-                            <?php if (!$isNonRab): ?>
-                            Akan memotong realisasi pengajuan ini secara otomatis (FIFO)
+                            <?php if ($hasAnyDirect): ?>
+                            Dipotong otomatis per komponen sama (Upah/Material/Alat, FIFO)
                             <?php else: ?>
                             Tidak memotong pengajuan ini (Biaya Lain-Lain / Non-RAB)
                             <?php endif; ?>
@@ -445,13 +476,15 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                 <?php endif; ?>
 
                 <?php 
+                $totalDetailDirect = 0;
+                $totalGlobalDirect = 0;
                 $totalDirect = 0;
                 $totalRap = 0;
                 $totalNonRab = 0;
                 ?>
 
-                <!-- 1. DIRECT COST (RAB/RAP) ITEM ANALYSIS -->
-                <?php if (!empty($directItems)): ?>
+                <!-- 1A. DETAIL RAP ITEM ANALYSIS -->
+                <?php if ($hasDetailDirect): ?>
                     <?php if (!empty($selectedPekerjaan)): ?>
                     <div class="alert alert-info mb-3">
                         <h6 class="alert-heading mb-2"><i class="mdi mdi-briefcase-outline"></i> Pekerjaan yang Diajukan (RAP)</h6>
@@ -487,14 +520,14 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                                 <?php 
                                 $harianRapSubcatsAdded = [];
                                 $totalHarianRap = 0;
-                                foreach ($directItems as $item): 
+                                foreach ($detailDirectItems as $item): 
                                     $subId = intval($item['subcategory_id'] ?? 0);
                                     $iType = trim($item['item_type'] ?? 'upah');
                                     $statKey = $subId . '_' . $iType;
                                     $stat = $harianSubcatStats[$statKey] ?? null;
                                     
                                     $itemTotalLap = getRequestItemTotal($item);
-                                    $totalDirect += $itemTotalLap;
+                                    $totalDetailDirect += $itemTotalLap;
                                     
                                     $rapSubcatTotal = $stat ? $stat['rap_total_cost'] : 0;
                                     if (!isset($harianRapSubcatsAdded[$statKey])) {
@@ -570,11 +603,11 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <tfoot>
                                 <tr class="table-light">
                                     <td colspan="6" class="text-end"><strong>Total Pengajuan</strong></td>
-                                    <td class="text-end"><strong><?= formatRupiah($totalDirect) ?></strong></td>
+                                    <td class="text-end"><strong><?= formatRupiah($totalDetailDirect) ?></strong></td>
                                     <td class="text-end"><strong><?= formatRupiah($totalHarianRap) ?></strong></td>
                                     <td colspan="2" class="text-center">
                                         <?php 
-                                        $totalDiff = $totalHarianRap - $totalDirect;
+                                        $totalDiff = $totalHarianRap - $totalDetailDirect;
                                         $totalPct = $totalHarianRap > 0 ? ($totalDiff / $totalHarianRap) * 100 : 0;
                                         if ($totalHarianRap > 0):
                                             if ($totalDiff < -0.01): ?>
@@ -593,7 +626,7 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                         </table>
                     </div>
                     <?php else: ?>
-                    <!-- BORONGAN TABLE (8 COLUMNS AS PER GAMBAR 1) -->
+                    <!-- BORONGAN TABLE (8 COLUMNS WITH QUICK QTY SYNC) -->
                     <div class="table-responsive mb-4">
                         <table class="table table-bordered table-sm align-middle font-size-12">
                             <thead class="table-light">
@@ -610,18 +643,23 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             </thead>
                             <tbody>
                                 <?php 
-                                foreach ($directItems as $item): 
+                                foreach ($detailDirectItems as $item): 
                                     $itemQty = getRequestItemEffectiveQty($item);
                                     $hargaLapangan = getRequestItemTotal($item);
-                                    $totalDirect += $hargaLapangan;
+                                    $totalDetailDirect += $hargaLapangan;
                                     
                                     $hargaRap = ($item['rap_unit_price'] ?? 0) * $itemQty;
                                     $totalRap += $hargaRap;
                                     
-                                    $qtyRap = $item['rap_qty'] ?? 0;
-                                    $remainingQty = $qtyRap - ($item['approved_qty'] ?? 0);
+                                    $subId = intval($item['subcategory_id'] ?? 0);
+                                    $comp = strtolower(trim((string)($item['item_type'] ?? 'material')));
+                                    if (!in_array($comp, ['upah', 'material', 'alat'], true)) $comp = 'material';
+                                    $quickRatioEff = floatval($quickRatios[$subId][$comp]['eff'] ?? 0.0);
+                                    $qtyRap = floatval($item['rap_qty'] ?? 0);
+                                    $quickUsedQty = $qtyRap * $quickRatioEff;
+                                    $remainingQty = max(0.0, $qtyRap - floatval($item['approved_qty'] ?? 0) - $quickUsedQty);
                                     $isOverQty = $itemQty > $remainingQty && $qtyRap > 0;
-                                    $afterApproval = $remainingQty - $itemQty;
+                                    $afterApproval = max(0.0, $remainingQty - $itemQty);
                                 ?>
                                 <tr class="<?= $isOverQty ? 'table-danger' : '' ?>">
                                     <td>
@@ -670,7 +708,7 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                                         <?php if ($qtyRap > 0): ?>
                                             <?php if ($isOverQty): ?>
                                             <span class="badge bg-danger">⚠️ OVER QTY</span>
-                                            <br><small class="text-danger">Proyeksi sisa: <?= formatVolume($afterApproval) ?></small>
+                                            <br><small class="text-danger">Proyeksi sisa: <?= formatVolume($remainingQty - $itemQty) ?></small>
                                             <?php else: ?>
                                             <span class="badge bg-success">OK</span>
                                             <br><small class="text-success">Proyeksi sisa: <?= formatVolume($afterApproval) ?></small>
@@ -687,11 +725,11 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <tfoot>
                                 <tr class="table-light">
                                     <td colspan="4" class="text-end"><strong>Total Item RAP</strong></td>
-                                    <td class="text-end"><strong><?= formatRupiah($totalDirect) ?></strong></td>
+                                    <td class="text-end"><strong><?= formatRupiah($totalDetailDirect) ?></strong></td>
                                     <td class="text-end"><strong><?= formatRupiah($totalRap) ?></strong></td>
                                     <td colspan="2">
                                         <?php 
-                                        $diff = $totalRap - $totalDirect;
+                                        $diff = $totalRap - $totalDetailDirect;
                                         if ($diff > 0): ?>
                                         <span class="text-success fw-bold">+<?= formatRupiah($diff) ?> (HEMAT)</span>
                                         <?php elseif ($diff < 0): ?>
@@ -707,6 +745,98 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                     <?php endif; ?>
                 <?php endif; ?>
 
+                <!-- 1B. GLOBAL DIRECT COST ITEMS (NO PRICE COMPARISON / NO PER-ITEM QTY STATUS) -->
+                <?php if ($hasGlobalDirect): ?>
+                <h6 class="mb-3 text-primary"><i class="mdi mdi-format-list-bulleted"></i> Rincian Item Biaya Langsung</h6>
+                <div class="table-responsive mb-3">
+                    <table class="table table-bordered table-sm align-middle font-size-12">
+                        <thead class="table-light">
+                            <tr>
+                                <th width="40" class="text-center">No</th>
+                                <th>Uraian / Nama Item</th>
+                                <th width="90" class="text-center">Tipe</th>
+                                <th width="85" class="text-end">Volume</th>
+                                <th width="65" class="text-center">Satuan</th>
+                                <th width="125" class="text-end">Harga Satuan</th>
+                                <th width="140" class="text-end">Total</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php
+                            $gNo = 1;
+                            $typeBadgeMap = [
+                                'upah' => ['label' => 'Upah', 'cls' => 'bg-primary'],
+                                'material' => ['label' => 'Material', 'cls' => 'bg-success'],
+                                'alat' => ['label' => 'Alat', 'cls' => 'bg-warning text-dark'],
+                            ];
+                            foreach ($globalDirectItems as $item):
+                                $gSub = getRequestItemTotal($item);
+                                $totalGlobalDirect += $gSub;
+                                $iType = strtolower(trim((string)($item['item_type'] ?? 'material')));
+                                $tMeta = $typeBadgeMap[$iType] ?? ['label' => ucfirst($iType ?: 'Material'), 'cls' => 'bg-secondary'];
+                            ?>
+                            <tr>
+                                <td class="text-center"><?= $gNo++ ?></td>
+                                <td>
+                                    <strong><?= sanitize($item['item_name']) ?></strong>
+                                    <?php if (!empty($item['notes'])): ?>
+                                    <small class="text-muted d-block mt-1"><?= sanitize($item['notes']) ?></small>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="text-center"><span class="badge <?= $tMeta['cls'] ?>"><?= $tMeta['label'] ?></span></td>
+                                <td class="text-end"><?= formatVolume(getRequestItemEffectiveQty($item)) ?></td>
+                                <td class="text-center"><?= sanitize($item['unit'] ?: 'ls') ?></td>
+                                <td class="text-end"><?= formatRupiah($item['unit_price'], false) ?></td>
+                                <td class="text-end fw-bold"><?= formatRupiah($gSub, false) ?></td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                        <tfoot class="table-light">
+                            <tr>
+                                <td colspan="6" class="text-end"><strong>TOTAL BIAYA LANGSUNG</strong></td>
+                                <td class="text-end fw-bold text-primary"><?= formatRupiah($totalGlobalDirect) ?></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+
+                <?php if ($projectFinSummary):
+                    $rapExclPpn = floatval($projectFinSummary['rap_excl_ppn'] ?? 0);
+                    $currDirectActual = floatval($projectFinSummary['grand_direct_excl_ppn'] ?? 0);
+                    $thisDirectVal = $totalDetailDirect + $totalGlobalDirect;
+                    $projRemainingRap = $rapExclPpn - $currDirectActual - $thisDirectVal;
+                ?>
+                <div class="card border-info bg-light mb-3">
+                    <div class="card-body py-2 px-3">
+                        <h6 class="text-info mb-2 font-size-12"><i class="mdi mdi-finance me-1"></i> Ringkasan Pagu RAP Proyek (Excl. PPN)</h6>
+                        <div class="row g-2 text-center font-size-12">
+                            <div class="col-md-3 col-6">
+                                <div class="text-muted">Total Pagu RAP</div>
+                                <strong class="text-dark"><?= formatRupiah($rapExclPpn) ?></strong>
+                            </div>
+                            <div class="col-md-3 col-6">
+                                <div class="text-muted">Realisasi Berjalan</div>
+                                <strong class="text-primary"><?= formatRupiah($currDirectActual) ?></strong>
+                            </div>
+                            <div class="col-md-3 col-6">
+                                <div class="text-muted">Nilai Pengajuan Ini</div>
+                                <strong class="text-dark"><?= formatRupiah($thisDirectVal) ?></strong>
+                            </div>
+                            <div class="col-md-3 col-6">
+                                <div class="text-muted">Proyeksi Sisa Pagu</div>
+                                <strong class="<?= $projRemainingRap < 0 ? 'text-danger' : 'text-success' ?>">
+                                    <?= formatRupiah($projRemainingRap) ?>
+                                    <?php if ($projRemainingRap < 0): ?><span class="badge bg-danger ms-1">Overbudget</span><?php endif; ?>
+                                </strong>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
+                <?php endif; ?>
+
+                <?php $totalDirect = $totalDetailDirect + $totalGlobalDirect; ?>
+
                 <!-- 2. NON-RAB ITEMS BREAKDOWN -->
                 <?php if (!empty($nonRabItems)): ?>
                 <h6 class="mb-3" style="color: #6f42c1;"><i class="mdi mdi-receipt"></i> Rincian Pengeluaran Biaya Non-RAB</h6>
@@ -720,7 +850,6 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                                 <th width="70">Satuan</th>
                                 <th width="130" class="text-end">Harga Satuan</th>
                                 <th width="150" class="text-end">Total</th>
-                                <th width="90" class="text-center">Bukti Nota</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -742,24 +871,6 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                                 <td><?= sanitize($item['unit'] ?: 'ls') ?></td>
                                 <td class="text-end"><?= formatRupiah($item['unit_price'], false) ?></td>
                                 <td class="text-end"><strong><?= formatRupiah($subtotal, false) ?></strong></td>
-                                <td class="text-center">
-                                    <?php if (!empty($item['receipt_file'])): 
-                                        $fileUrl = $baseUrl . '/uploads/receipts/' . $item['receipt_file'];
-                                        $ext = strtolower(pathinfo($item['receipt_file'], PATHINFO_EXTENSION));
-                                    ?>
-                                        <?php if (in_array($ext, ['jpg', 'jpeg', 'png', 'webp'])): ?>
-                                        <a href="<?= $fileUrl ?>" target="_blank" class="btn btn-sm btn-outline-primary py-0 px-2" title="Lihat Foto Nota">
-                                            <i class="mdi mdi-image"></i>
-                                        </a>
-                                        <?php else: ?>
-                                        <a href="<?= $fileUrl ?>" target="_blank" class="btn btn-sm btn-outline-secondary py-0 px-2" title="Unduh File Bukti">
-                                            <i class="mdi mdi-file-document"></i>
-                                        </a>
-                                        <?php endif; ?>
-                                    <?php else: ?>
-                                        <span class="text-muted">-</span>
-                                    <?php endif; ?>
-                                </td>
                             </tr>
                             <?php endforeach; ?>
                         </tbody>
@@ -767,18 +878,50 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <tr>
                                 <td colspan="5" class="text-end"><strong>TOTAL BIAYA NON-RAB</strong></td>
                                 <td class="text-end fw-bold" style="color: #6f42c1;"><?= formatRupiah($totalNonRab) ?></td>
-                                <td></td>
                             </tr>
                         </tfoot>
                     </table>
                 </div>
                 <?php endif; ?>
 
-                <!-- Subtotals summary bar (Gambar 1 style) -->
-                <?php if (!empty($directItems) && !empty($nonRabItems)): ?>
+                <!-- REQUEST ATTACHMENTS PREVIEW -->
+                <?php if (!empty($selectedAttachments)): ?>
+                <div class="card border-secondary mb-3">
+                    <div class="card-header bg-light py-2">
+                        <h6 class="mb-0 font-size-12"><i class="mdi mdi-paperclip text-info me-1"></i> Lampiran Nota Pengajuan (<?= count($selectedAttachments) ?>)</h6>
+                    </div>
+                    <div class="card-body py-2">
+                        <div class="row g-2">
+                            <?php foreach ($selectedAttachments as $att):
+                                $ext = strtolower(pathinfo($att['filename'], PATHINFO_EXTENSION));
+                                $isImg = in_array($att['file_type'] ?? '', ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'], true) || in_array($ext, ['jpg', 'jpeg', 'png', 'webp'], true);
+                                $fileUrl = $baseUrl . '/uploads/receipts/' . rawurlencode($att['filename']);
+                                $origLabel = $att['original_name'] ?: $att['filename'];
+                            ?>
+                            <div class="col-md-6">
+                                <a href="<?= $fileUrl ?>" target="_blank" class="border rounded p-2 d-flex align-items-center bg-light text-decoration-none text-dark">
+                                    <?php if ($isImg): ?>
+                                    <img src="<?= $fileUrl ?>" style="width:40px;height:40px;object-fit:cover;" class="rounded border me-2" alt="<?= sanitize($origLabel) ?>">
+                                    <?php else: ?>
+                                    <i class="mdi mdi-file-pdf-box text-danger fs-3 me-2"></i>
+                                    <?php endif; ?>
+                                    <div class="text-truncate font-size-12">
+                                        <div class="fw-semibold text-truncate"><?= sanitize($origLabel) ?></div>
+                                        <small class="text-muted"><?= strtoupper($ext) ?></small>
+                                    </div>
+                                </a>
+                            </div>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
+
+                <!-- Subtotals summary bar -->
+                <?php if ($hasAnyDirect && !empty($nonRabItems)): ?>
                 <div class="alert alert-secondary d-flex justify-content-between align-items-center py-2 mb-3">
                     <div>
-                        <span class="me-3">Subtotal RAP: <strong><?= formatRupiah($totalDirect) ?></strong></span>
+                        <span class="me-3">Subtotal Biaya Langsung: <strong><?= formatRupiah($totalDirect) ?></strong></span>
                         <span>Subtotal Non-RAB: <strong><?= formatRupiah($totalNonRab) ?></strong></span>
                     </div>
                     <div>
@@ -788,41 +931,56 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                 <?php endif; ?>
 
                 <?php
-                // Calculate authoritative gross total matching the list
-                $calculatedGrossTotal = 0;
-                if ($isNonRab) {
-                    $calculatedGrossTotal = $totalNonRab ?? 0;
-                } elseif ($isMixed) {
-                    $calculatedGrossTotal = ($totalDirect ?? 0) + ($totalNonRab ?? 0);
-                } else {
-                    $calculatedGrossTotal = $totalDirect ?? 0;
-                }
+                // Authoritative Strict Same-Component FIFO projection from computeRequestFifoProjection()
+                $calculatedGrossTotal = $fifoProjection ? floatval($fifoProjection['gross_total']) : ($totalDirect + $totalNonRab);
                 if ($calculatedGrossTotal <= 0 && !empty($selectedRequest['total_amount'])) {
                     $calculatedGrossTotal = floatval($selectedRequest['total_amount']);
                 }
-
-                // Sisa deduction applies to direct items (pure RAB or mixed direct portion)
-                $deductibleAmount = (!$isNonRab) ? ($totalDirect ?? $calculatedGrossTotal) : 0;
-                $potonganSisa = ($isAdmin && $availableSisaLapangan > 0) ? min($availableSisaLapangan, $deductibleAmount) : 0;
+                $potonganSisa = ($isAdmin && $fifoProjection) ? floatval($fifoProjection['deduction_total']) : 0.0;
                 $totalNettTransfer = max(0, $calculatedGrossTotal - $potonganSisa);
                 $sisaSetelahnya = max(0, $availableSisaLapangan - $potonganSisa);
                 ?>
 
-                <!-- Grand Total & Calculation Box -->
-                <?php if ($potonganSisa > 0): ?>
+                <!-- Grand Total & Strict Same-Component FIFO Calculation Box -->
+                <?php if ($isAdmin && $fifoProjection && ($availableSisaLapangan > 0 || $potonganSisa > 0)): ?>
                 <div class="card border border-warning shadow-sm mb-3">
                     <div class="card-header bg-dark text-white py-2 d-flex justify-content-between align-items-center">
-                        <span class="fw-bold"><i class="mdi mdi-calculator me-1 text-warning"></i> RINCIAN PERHITUNGAN NILAI PENGAJUAN</span>
-                        <span class="badge bg-warning text-dark font-size-10"><i class="mdi mdi-information-outline"></i> Ada Pemotongan Sisa Lapangan</span>
+                        <span class="fw-bold"><i class="mdi mdi-calculator me-1 text-warning"></i> RINCIAN PERHITUNGAN NILAI PENGAJUAN (FIFO PER KOMPONEN)</span>
+                        <span class="badge <?= $potonganSisa > 0 ? 'bg-warning text-dark' : 'bg-secondary' ?> font-size-10">
+                            <i class="mdi mdi-information-outline"></i> <?= $potonganSisa > 0 ? 'Ada Pemotongan Sisa Lapangan' : 'Tidak Ada Potongan Komponen Cocok' ?>
+                        </span>
                     </div>
                     <div class="card-body p-3 bg-light">
+                        <div class="table-responsive mb-2">
+                            <table class="table table-sm table-bordered mb-0 bg-white font-size-12">
+                                <thead class="table-light">
+                                    <tr>
+                                        <th>Komponen</th>
+                                        <th class="text-end">Sisa Pool Tersedia</th>
+                                        <th class="text-end">Kebutuhan Pengajuan</th>
+                                        <th class="text-end text-success">Potongan FIFO</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach (['upah' => 'Upah', 'material' => 'Material', 'alat' => 'Alat'] as $ck => $clbl): ?>
+                                    <tr>
+                                        <td><strong><?= $clbl ?></strong></td>
+                                        <td class="text-end"><?= formatRupiah($fifoProjection['avail_pool'][$ck] ?? 0) ?></td>
+                                        <td class="text-end"><?= formatRupiah($fifoProjection['direct_by_comp'][$ck] ?? 0) ?></td>
+                                        <td class="text-end fw-bold text-success">- <?= formatRupiah($fifoProjection['deduction_by_comp'][$ck] ?? 0) ?></td>
+                                    </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+
                         <!-- 1. Total Pengajuan -->
                         <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
                             <div>
                                 <strong class="text-dark font-size-13">Total Nilai Pengajuan</strong>
                                 <small class="text-muted d-block font-size-11">
                                     <?php if ($isMixed): ?>
-                                    Direct Cost (<?= formatRupiah($totalDirect ?? 0) ?>) + Biaya Lain-Lain (<?= formatRupiah($totalNonRab ?? 0) ?>)
+                                    Direct Cost (<?= formatRupiah($totalDirect) ?>) + Biaya Lain-Lain (<?= formatRupiah($totalNonRab) ?>)
                                     <?php else: ?>
                                     Total akumulasi dari seluruh item yang diajukan pada rincian di atas
                                     <?php endif; ?>
@@ -836,7 +994,7 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <div>
                                 <span class="fw-bold text-success font-size-13"><i class="mdi mdi-minus-circle-outline me-1"></i> Potongan Sisa Anggaran Lapangan (FIFO)</span>
                                 <small class="text-muted d-block font-size-11">
-                                    Dipotong dari total sisa anggaran riil lapangan (<?= formatRupiah($availableSisaLapangan) ?>)
+                                    Hanya memotong komponen yang sama (Upah &rarr; Upah, Material &rarr; Material, Alat &rarr; Alat)
                                 </small>
                             </div>
                             <span class="fs-6 fw-bold text-success">- <?= formatRupiah($potonganSisa) ?></span>
@@ -851,7 +1009,7 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <div class="text-end">
                                 <span class="fs-4 fw-bold text-warning"><?= formatRupiah($totalNettTransfer) ?></span>
                                 <small class="d-block text-white-50 font-size-11 mt-1">
-                                    Proyeksi sisa anggaran di lapangan setelah pengajuan ini: <strong class="<?= $sisaSetelahnya > 0 ? 'text-success' : 'text-white' ?>"><?= formatRupiah($sisaSetelahnya) ?></strong>
+                                    Proyeksi total sisa pool lapangan setelah pengajuan ini: <strong class="<?= $sisaSetelahnya > 0 ? 'text-success' : 'text-white' ?>"><?= formatRupiah($sisaSetelahnya) ?></strong>
                                 </small>
                             </div>
                         </div>
@@ -871,7 +1029,8 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                     </div>
                     <div class="card-body">
                         <?php if ($canApproveThis): ?>
-                        <form method="POST" action="view.php?id=<?= $projectId ?>&tab=approval">
+                        <form method="POST" action="view.php?id=<?= $projectId ?>&tab=approval" id="tabApprovalForm">
+                            <?= csrfField() ?>
                             <input type="hidden" name="project_id" value="<?= $projectId ?>">
                             <input type="hidden" name="request_id" value="<?= $selectedRequest['id'] ?>">
 
@@ -890,12 +1049,12 @@ if (!empty($project['start_date']) && !empty($project['duration_days'])) {
                             <?php endif; ?>
 
                             <div class="mb-3">
-                                <label class="form-label small fw-bold">Catatan Approval / Penolakan (Opsional)</label>
-                                <textarea class="form-control form-control-sm" name="notes" rows="2" placeholder="Tuliskan catatan atau alasan penolakan..."></textarea>
+                                <label class="form-label small fw-bold">Catatan Approval / Penolakan (Opsional untuk Setuju, Wajib untuk Tolak)</label>
+                                <textarea class="form-control form-control-sm" name="notes" id="tabApprovalNotes" rows="2" placeholder="Tuliskan catatan atau alasan penolakan..."></textarea>
                             </div>
 
                             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
-                                <button type="submit" name="action" value="reject_request_tab" class="btn btn-outline-danger btn-sm" onclick="return confirm('Apakah Anda yakin ingin MENOLAK pengajuan dana ini?');">
+                                <button type="submit" name="action" value="reject_request_tab" class="btn btn-outline-danger btn-sm" onclick="var n=document.getElementById('tabApprovalNotes'); if(!n.value.trim()){alert('Alasan penolakan wajib diisi!'); n.focus(); return false;} return confirm('Apakah Anda yakin ingin MENOLAK pengajuan dana ini?');">
                                     <i class="mdi mdi-close-circle"></i> Tolak Pengajuan
                                 </button>
                                 <div class="d-flex gap-2">

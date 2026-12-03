@@ -7,6 +7,9 @@
 // Set default timezone to Asia/Jakarta (WIB)
 date_default_timezone_set('Asia/Jakarta');
 
+require_once __DIR__ . '/allocation_engine.php';
+require_once __DIR__ . '/request_service.php';
+
 /**
  * Format number as Indonesian Rupiah
  * @param float $number
@@ -2127,110 +2130,33 @@ function batchGetSubcatRapItemQtyMap($projectId) {
  * @return array|null
  */
 function calculateProjectRealtimeStats($projectId) {
-    $project = dbGetRow("SELECT * FROM projects WHERE id = ?", [$projectId]);
-    if (!$project) return null;
+    $summary = computeProjectFinancialSummary(intval($projectId));
+    if (!$summary) return null;
 
-    $rabOverheadPct = getProjectOverheadProfitPct($project, 'rab');
-    $rapOverheadPct = getProjectOverheadProfitPct($project, 'rap');
-    $ppnPct = floatval($project['ppn_percentage'] ?? 11);
-
-    // Pre-calculate RAB AHSP component totals dynamically
-    $rabBreakdowns = batchGetAhspComponentBreakdowns($projectId);
-    $ahspPrices = [];
-    foreach ($rabBreakdowns as $ahspId => $bd) {
-        $ahspPrices[$ahspId] = floatval($bd['total'] ?? 0.0);
-    }
-
-    // Pre-calculate RAP base unit prices dynamically per subcategory_id
-    $rapUnitPriceMap = batchGetRapItemUnitPrices($projectId);
-
-    // Pre-load actual spending per subcategory (pure in-memory computation)
-    $actualSpendingMap = batchGetActualSpendingBySubcategory($projectId);
-
-    // Fetch categories and subcategories (no stored unit_price columns read)
-    $categories = dbGetAll("
-        SELECT rc.id, rc.code, rc.name, rc.sort_order
-        FROM rab_categories rc
-        WHERE rc.project_id = ?
-        ORDER BY rc.sort_order, rc.code
-    ", [$projectId]);
-
-    $categoryStats = [];
-    $subtotalRab = 0;
-    $totalRap = 0;
-    $totalActual = 0;
-
-    foreach ($categories as $cat) {
-        $subcats = dbGetAll("
-            SELECT rs.id, rs.code, rs.name, rs.unit, rs.volume as rab_volume, rs.ahsp_id,
-                   rap.volume as rap_volume
-            FROM rab_subcategories rs
-            LEFT JOIN rap_items rap ON rs.id = rap.subcategory_id
-            WHERE rs.category_id = ?
-            ORDER BY rs.sort_order, rs.code
-        ", [$cat['id']]);
-
-        $catRab = 0;
-        $catRap = 0;
-        $catActual = 0;
-
-        foreach ($subcats as $sub) {
-            // RAB calculation (100% dynamic from project_ahsp_details)
-            $rabBasePrice = floatval($ahspPrices[$sub['ahsp_id']] ?? 0.0);
-            $rabUnitPrice = $rabBasePrice * (1 + ($rabOverheadPct / 100));
-            $subRab = floatval($sub['rab_volume']) * $rabUnitPrice;
-            $catRab += $subRab;
-
-            // RAP calculation (100% dynamic via batchGetRapItemUnitPrices)
-            $rapVol = (isset($sub['rap_volume']) && $sub['rap_volume'] !== null) ? floatval($sub['rap_volume']) : floatval($sub['rab_volume']);
-            $rapBasePrice = floatval($rapUnitPriceMap[intval($sub['id'])] ?? 0.0);
-            $rapUnitPrice = $rapBasePrice * (1 + ($rapOverheadPct / 100));
-            $subRap = $rapVol * $rapUnitPrice;
-            $catRap += $subRap;
-
-            // Actual calculation
-            $subAct = floatval($actualSpendingMap[$sub['id']] ?? 0);
-            if ($subAct < 0) $subAct = 0;
-            $catActual += $subAct;
-        }
-
-        $categoryStats[] = [
-            'id' => $cat['id'],
-            'code' => $cat['code'],
-            'name' => $cat['name'],
-            'rab_total' => $catRab,
-            'rap_total' => $catRap,
-            'actual_total' => $catActual
-        ];
-
-        $subtotalRab += $catRab;
-        $totalRap += $catRap;
-        $totalActual += $catActual;
-    }
-
-    $ppnAmount = $subtotalRab * ($ppnPct / 100);
-    $totalRabWithPpn = $subtotalRab + $ppnAmount;
-    $totalRabRounded = ceil($totalRabWithPpn / 10) * 10;
-
-    // Non-RAB / Biaya Lain-Lain Actual Spending
-    $totalNonRabActual = getProjectNonRabActualTotal($projectId);
-    $totalConsolidatedActual = $totalActual + $totalNonRabActual;
-    $netProjectMargin = $totalRabRounded - $totalConsolidatedActual;
+    $project = $summary['project'];
 
     return [
         'project' => $project,
         'name' => $project['name'],
         'id' => $project['id'],
-        'subtotal_rab' => $subtotalRab,
-        'ppn_amount' => $ppnAmount,
-        'total_rab' => $totalRabRounded,
-        'total_rab_raw' => $totalRabWithPpn,
-        'total_rap' => $totalRap,
-        'total_actual' => $totalActual,
-        'category_stats' => $categoryStats,
-        'total_non_rab_actual' => $totalNonRabActual,
-        'total_consolidated_actual' => $totalConsolidatedActual,
-        'net_project_margin' => $netProjectMargin
+        'subtotal_rab' => $summary['rab_excl_ppn'],
+        'ppn_amount' => $summary['rab_ppn'],
+        'total_rab' => $summary['rab_inc_ppn_rounded'],
+        'total_rab_raw' => $summary['rab_inc_ppn'],
+        'total_rap' => $summary['rap_excl_ppn'],
+        'total_rap_inc_ppn_rounded' => $summary['rap_inc_ppn_rounded'],
+        'total_actual' => $summary['grand_direct_excl_ppn'],
+        'category_stats' => $summary['category_stats'],
+        'total_non_rab_actual' => $summary['non_rab_actual_excl_ppn'],
+        'total_consolidated_actual' => $summary['grand_actual_excl_ppn'],
+        'total_consolidated_actual_ppn' => $summary['grand_actual_ppn'],
+        'total_consolidated_actual_inc_ppn' => $summary['grand_actual_inc_ppn'],
+        'total_consolidated_actual_inc_ppn_rounded' => $summary['grand_actual_inc_ppn_rounded'],
+        'net_project_margin' => $summary['net_margin_inc_ppn_rounded'],
+        'net_project_margin_excl_ppn' => $summary['net_margin_excl_ppn'],
+        'net_project_margin_inc_ppn_rounded' => $summary['net_margin_inc_ppn_rounded'],
+        'unallocated_overbudget' => $summary['unallocated_overbudget'],
+        'financial_summary' => $summary,
     ];
 }
 
@@ -2314,233 +2240,11 @@ function batchGetRapAhspComponentBreakdowns($projectId) {
  * @return array ['spending' => array, 'breakdown' => array, 'weekly' => array]
  */
 function syncProjectWeeklyProgress($projectId, $persistToDb = false, $forceRefresh = false) {
-    static $cache = [];
     $projectId = intval($projectId);
     if (!$projectId) {
-        return ['spending' => [], 'breakdown' => [], 'weekly' => []];
+        return runTwoPassAllocationEngine([], [], [], []);
     }
-
-    if (!$forceRefresh && isset($cache[$projectId])) {
-        return $cache[$projectId];
-    }
-
-    $project = dbGetRow("SELECT id, name, start_date, duration_days FROM projects WHERE id = ?", [$projectId]);
-    if (!$project) {
-        return ['spending' => [], 'breakdown' => [], 'weekly' => []];
-    }
-
-    // 1. Get all approved requests
-    $requests = dbGetAll("
-        SELECT r.id, r.request_number, r.target_week, r.week_number, r.is_actualized,
-               ra.remaining_upah, ra.remaining_material, ra.remaining_alat
-        FROM requests r
-        LEFT JOIN request_actuals ra ON ra.request_id = r.id
-        WHERE r.project_id = ? AND r.status = 'approved' AND (r.request_type IN ('rab', 'mixed') OR r.request_type IS NULL)
-        ORDER BY r.id ASC
-    ", [$projectId]);
-
-    if (empty($requests)) {
-        $cache[$projectId] = ['spending' => [], 'breakdown' => [], 'weekly' => []];
-        return $cache[$projectId];
-    }
-
-    $reqIds = array_column($requests, 'id');
-    $placeholders = implode(',', array_fill(0, count($reqIds), '?'));
-
-    // 2. Fetch all request items for all approved requests in ONE query (base input fields only)
-    $allItems = dbGetAll("
-        SELECT reqi.id, reqi.request_id, reqi.subcategory_id, reqi.subcat_details, reqi.item_code, reqi.item_type,
-               reqi.unit_price, reqi.quantity, reqi.work_type, reqi.work_quantity, reqi.work_duration,
-               pi.category as pi_category
-        FROM request_items reqi
-        LEFT JOIN project_items pi ON pi.item_code = reqi.item_code AND pi.project_id = ?
-        WHERE reqi.request_id IN ($placeholders)
-        ORDER BY reqi.request_id ASC, reqi.id ASC
-    ", array_merge([$projectId], $reqIds));
-
-    $itemsByReq = [];
-    foreach ($allItems as $item) {
-        $itemsByReq[$item['request_id']][] = $item;
-    }
-
-    // 3. Valid subcategories & dynamic RAP qty capacity map (single batch query, no stored subcat_details.rap_qty dependency)
-    $validSubcatRows = dbGetAll("
-        SELECT rs.id 
-        FROM rab_subcategories rs
-        JOIN rab_categories rc ON rs.category_id = rc.id
-        WHERE rc.project_id = ?
-    ", [$projectId]);
-    $validSubcatMap = array_flip(array_column($validSubcatRows, 'id'));
-    $rapQtyMap = batchGetSubcatRapItemQtyMap($projectId);
-
-    $spendingBySubcat = [];
-    $breakdownBySubcat = [];
-    $weeklyBySubcat = [];
-    $usedByItemSubcat = [];
-
-    foreach ($requests as $req) {
-        $reqId = intval($req['id']);
-        $targetWeek = intval($req['target_week'] ?: ($req['week_number'] ?: 1));
-        $reqItems = $itemsByReq[$reqId] ?? [];
-
-        // Calculate gross per subcategory & component for this request
-        $reqSubcatGross = [];
-        $reqCompGross = ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
-
-        foreach ($reqItems as $item) {
-            if (empty($item['subcategory_id']) && empty($item['subcat_details'])) {
-                continue;
-            }
-
-            // Determine component
-            $comp = strtolower(trim($item['item_type'] ?? ''));
-            if (!in_array($comp, ['upah', 'material', 'alat'])) {
-                $comp = strtolower(trim($item['pi_category'] ?? ''));
-            }
-            if (!in_array($comp, ['upah', 'material', 'alat'])) {
-                $comp = 'material';
-            }
-
-            $itemWorkType = $item['work_type'] ?? 'borongan';
-            if ($itemWorkType === 'harian') {
-                $subId = intval($item['subcategory_id']);
-                if ($subId > 0 && isset($validSubcatMap[$subId])) {
-                    $amt = getRequestItemTotal($item);
-                    $reqSubcatGross[$subId][$comp] = ($reqSubcatGross[$subId][$comp] ?? 0.0) + $amt;
-                    $reqCompGross[$comp] += $amt;
-                }
-                continue;
-            }
-
-            $itemQty = getRequestItemEffectiveQty($item);
-            $itemPrice = floatval($item['unit_price']);
-            $subcatDetails = json_decode($item['subcat_details'] ?? '', true);
-
-            if (!empty($subcatDetails) && is_array($subcatDetails)) {
-                $remaining = $itemQty;
-                $itemCode = (string)($item['item_code'] ?? '');
-
-                foreach ($subcatDetails as $sd) {
-                    if ($remaining <= 0) break;
-                    $subId = intval($sd['subcategory_id'] ?? 0);
-                    if (!isset($validSubcatMap[$subId])) continue;
-
-                    // Dynamic rap_qty from live RAP AHSP; fallback to legacy JSON only if live RAP detail no longer exists
-                    if ($itemCode !== '' && isset($rapQtyMap[$itemCode][$subId])) {
-                        $rapQty = floatval($rapQtyMap[$itemCode][$subId]);
-                    } else {
-                        $rapQty = floatval($sd['rap_qty'] ?? 0);
-                    }
-                    $usedAlready = $usedByItemSubcat[$itemCode][$subId] ?? 0.0;
-                    $actualSisa = max(0.0, $rapQty - $usedAlready);
-
-                    $fillAmount = min($remaining, $actualSisa);
-                    if ($fillAmount <= 0) continue;
-
-                    $amt = $fillAmount * $itemPrice;
-                    $reqSubcatGross[$subId][$comp] = ($reqSubcatGross[$subId][$comp] ?? 0.0) + $amt;
-                    $reqCompGross[$comp] += $amt;
-
-                    $usedByItemSubcat[$itemCode][$subId] = $usedAlready + $fillAmount;
-                    $remaining -= $fillAmount;
-                }
-
-                if ($remaining > 0 && !empty($subcatDetails)) {
-                    $lastSubcatId = intval(end($subcatDetails)['subcategory_id'] ?? 0);
-                    if (isset($validSubcatMap[$lastSubcatId])) {
-                        $amt = $remaining * $itemPrice;
-                        $reqSubcatGross[$lastSubcatId][$comp] = ($reqSubcatGross[$lastSubcatId][$comp] ?? 0.0) + $amt;
-                        $reqCompGross[$comp] += $amt;
-                        $usedByItemSubcat[$itemCode][$lastSubcatId] = ($usedByItemSubcat[$itemCode][$lastSubcatId] ?? 0.0) + $remaining;
-                    }
-                }
-            } else {
-                $subId = intval($item['subcategory_id']);
-                if ($subId > 0 && isset($validSubcatMap[$subId])) {
-                    $amt = $itemQty * $itemPrice;
-                    $reqSubcatGross[$subId][$comp] = ($reqSubcatGross[$subId][$comp] ?? 0.0) + $amt;
-                    $reqCompGross[$comp] += $amt;
-                }
-            }
-        }
-
-        // Apply actualization sisa for this request
-        $isActualized = intval($req['is_actualized'] ?? 0) === 1;
-        $sisa = [
-            'upah' => $isActualized ? floatval($req['remaining_upah'] ?? 0) : 0.0,
-            'material' => $isActualized ? floatval($req['remaining_material'] ?? 0) : 0.0,
-            'alat' => $isActualized ? floatval($req['remaining_alat'] ?? 0) : 0.0
-        ];
-
-        // Deductions per component
-        $compDeductions = ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
-        $leftoverSisa = 0.0;
-        foreach (['upah', 'material', 'alat'] as $c) {
-            $gross = $reqCompGross[$c];
-            $rem = $sisa[$c];
-            if ($rem <= $gross) {
-                $compDeductions[$c] = $rem;
-            } else {
-                $compDeductions[$c] = $gross;
-                $leftoverSisa += ($rem - $gross);
-            }
-        }
-
-        // If leftover sisa, distribute across other components with remaining positive gross
-        if ($leftoverSisa > 0) {
-            $otherGross = 0.0;
-            foreach (['upah', 'material', 'alat'] as $c) {
-                $remainingGross = $reqCompGross[$c] - $compDeductions[$c];
-                if ($remainingGross > 0) $otherGross += $remainingGross;
-            }
-            if ($otherGross > 0) {
-                $toDist = min($leftoverSisa, $otherGross);
-                foreach (['upah', 'material', 'alat'] as $c) {
-                    $remainingGross = $reqCompGross[$c] - $compDeductions[$c];
-                    if ($remainingGross > 0) {
-                        $ded = $toDist * ($remainingGross / $otherGross);
-                        $compDeductions[$c] += $ded;
-                    }
-                }
-            }
-        }
-
-        // Net calculation per subcat & component
-        foreach ($reqSubcatGross as $subId => $compAmts) {
-            foreach (['upah', 'material', 'alat'] as $c) {
-                $grossAmt = floatval($compAmts[$c] ?? 0.0);
-                if ($grossAmt <= 0) continue;
-
-                $compGrossTotal = $reqCompGross[$c];
-                $deduction = 0.0;
-                if ($compDeductions[$c] > 0 && $compGrossTotal > 0) {
-                    $deduction = min($grossAmt, $compDeductions[$c] * ($grossAmt / $compGrossTotal));
-                }
-                $netAmt = max(0.0, $grossAmt - $deduction);
-
-                // Accumulate to weekly
-                if (!isset($weeklyBySubcat[$subId][$targetWeek])) {
-                    $weeklyBySubcat[$subId][$targetWeek] = ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0, 'total' => 0.0];
-                }
-                $weeklyBySubcat[$subId][$targetWeek][$c] += $netAmt;
-                $weeklyBySubcat[$subId][$targetWeek]['total'] += $netAmt;
-
-                // Accumulate to total
-                if (!isset($breakdownBySubcat[$subId])) {
-                    $breakdownBySubcat[$subId] = ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
-                }
-                $breakdownBySubcat[$subId][$c] += $netAmt;
-                $spendingBySubcat[$subId] = ($spendingBySubcat[$subId] ?? 0.0) + $netAmt;
-            }
-        }
-    }
-
-    $cache[$projectId] = [
-        'weekly' => $weeklyBySubcat,
-        'spending' => $spendingBySubcat,
-        'breakdown' => $breakdownBySubcat
-    ];
-    return $cache[$projectId];
+    return computeProjectAllocation($projectId, ['approved'], null, null, null, (bool)$forceRefresh);
 }
 
 /**
@@ -2592,9 +2296,12 @@ function getOverallProjectsRealtimeStats() {
     $activeProjects = 0;
     $completedProjects = 0;
     $totalRab = 0;
+    $totalRabExcl = 0;
     $totalRap = 0;
+    $totalRapInc = 0;
     $totalActual = 0;
     $totalNonRabActual = 0;
+    $totalConsolidatedInc = 0;
 
     foreach ($projects as $p) {
         if ($p['status'] === 'on_progress') $activeProjects++;
@@ -2603,75 +2310,53 @@ function getOverallProjectsRealtimeStats() {
         $stats = calculateProjectRealtimeStats($p['id']);
         if ($stats) {
             $totalRab += $stats['total_rab'];
+            $totalRabExcl += $stats['subtotal_rab'];
             $totalRap += $stats['total_rap'];
+            $totalRapInc += $stats['total_rap_inc_ppn_rounded'] ?? 0;
             $totalActual += $stats['total_actual'];
             $totalNonRabActual += $stats['total_non_rab_actual'] ?? 0;
+            $totalConsolidatedInc += $stats['total_consolidated_actual_inc_ppn_rounded'] ?? 0;
         }
     }
 
     $totalConsolidatedActual = $totalActual + $totalNonRabActual;
-    $netMargin = $totalRab - $totalConsolidatedActual;
+    $netMarginInc = $totalRab - $totalConsolidatedInc;
+    $netMarginExcl = $totalRabExcl - $totalConsolidatedActual;
 
     return [
         'total_projects' => $totalProjects,
         'active_projects' => $activeProjects,
         'completed_projects' => $completedProjects,
         'total_rab' => $totalRab,
+        'total_rab_excl_ppn' => $totalRabExcl,
         'total_rap' => $totalRap,
+        'total_rap_inc_ppn_rounded' => $totalRapInc,
         'total_actual' => $totalActual,
         'total_non_rab_actual' => $totalNonRabActual,
         'total_consolidated_actual' => $totalConsolidatedActual,
-        'net_margin' => $netMargin,
-        'total_net_margin' => $netMargin
+        'total_consolidated_actual_inc_ppn_rounded' => $totalConsolidatedInc,
+        'net_margin' => $netMarginInc,
+        'total_net_margin' => $netMarginInc,
+        'net_margin_excl_ppn' => $netMarginExcl,
+        'net_margin_inc_ppn_rounded' => $netMarginInc,
     ];
 }
 
 /**
  * Delete a request and all its associated items, actuals, attachments, and files
- * 
+ * Delegates to transactional deleteRequestTransaction() with FIFO reversal & downstream protection.
+ *
  * @param int $requestId
  * @return bool
  */
 function deleteRequest($requestId) {
     $requestId = intval($requestId);
     if ($requestId <= 0) return false;
-    
-    // 1. Delete request attachments (and physical files)
-    $attachments = dbGetAll("SELECT filename FROM request_attachments WHERE request_id = ?", [$requestId]);
-    $reqUploadDir = __DIR__ . '/../uploads/requests/';
-    foreach ($attachments as $att) {
-        if (!empty($att['filename'])) {
-            $filepath = $reqUploadDir . $att['filename'];
-            if (file_exists($filepath)) {
-                @unlink($filepath);
-            }
-        }
-    }
-    dbExecute("DELETE FROM request_attachments WHERE request_id = ?", [$requestId]);
-    
-    // 2. Delete request actuals and their attachments (and physical files)
-    $actuals = dbGetAll("SELECT id FROM request_actuals WHERE request_id = ?", [$requestId]);
-    $actUploadDir = __DIR__ . '/../uploads/actuals/';
-    foreach ($actuals as $act) {
-        $actAttachments = dbGetAll("SELECT filename FROM request_actual_attachments WHERE request_actual_id = ?", [$act['id']]);
-        foreach ($actAttachments as $att) {
-            if (!empty($att['filename'])) {
-                $filepath = $actUploadDir . $att['filename'];
-                if (file_exists($filepath)) {
-                    @unlink($filepath);
-                }
-            }
-        }
-        dbExecute("DELETE FROM request_actual_attachments WHERE request_actual_id = ?", [$act['id']]);
-    }
-    dbExecute("DELETE FROM request_actuals WHERE request_id = ?", [$requestId]);
-    
-    // 3. Delete request items
-    dbExecute("DELETE FROM request_items WHERE request_id = ?", [$requestId]);
-    
-    // 4. Delete the request record
-    $res = dbExecute("DELETE FROM requests WHERE id = ?", [$requestId]);
-    return $res > 0;
+
+    $actorId = function_exists('getCurrentUserId') ? (int)(getCurrentUserId() ?? 0) : 0;
+    $res = deleteRequestTransaction($requestId, $actorId);
+    $GLOBALS['last_delete_request_error'] = $res['success'] ? null : ($res['message'] ?? 'Gagal menghapus pengajuan.');
+    return !empty($res['success']);
 }
 
 /**
@@ -3178,27 +2863,41 @@ function duplicateProject($sourceProjectId, $newName, $newCode, $userId) {
             dbExecute("UPDATE projects SET rap_source_id = 0 WHERE id = ?", [$newProjectId]);
         }
         
-        // 10. Clone Requests (Direct requests only -> items, attachments, actuals, actual attachments)
-        $reqUploadDir = __DIR__ . '/../uploads/requests/';
+        // 10. Clone Requests (All request types: detail, quick, non_rab, mixed)
+        // Guarantees (V3.1):
+        //   - idempotency_key ALWAYS set to NULL (never copied!)
+        //   - request_fifo_deductions NEVER duplicated
+        //   - request_actuals.consumed_* ALWAYS reset to 0.00 (no legacy FIFO consumption leak!)
+        //   - entry_mode & allocation_scope preserved
+        //   - subcat_details JSON subcategory_id remapped to cloned subcategory IDs
+        //   - attachments copied from uploads/receipts/ (with fallback to legacy uploads/requests/)
+        $reqReceiptDir = __DIR__ . '/../uploads/receipts/';
+        $reqLegacyDir = __DIR__ . '/../uploads/requests/';
         $actUploadDir = __DIR__ . '/../uploads/actuals/';
-        if (!is_dir($reqUploadDir)) mkdir($reqUploadDir, 0755, true);
+        if (!is_dir($reqReceiptDir)) mkdir($reqReceiptDir, 0755, true);
         if (!is_dir($actUploadDir)) mkdir($actUploadDir, 0755, true);
-        
-        $requests = dbGetAll("SELECT * FROM requests WHERE project_id = ? AND (request_type = 'rab' OR request_type IS NULL) ORDER BY id ASC", [$sourceProjectId]);
+
+        $requests = dbGetAll("SELECT * FROM requests WHERE project_id = ? ORDER BY id ASC", [$sourceProjectId]);
         foreach ($requests as $req) {
             $newReqId = dbInsert("
                 INSERT INTO requests (
-                    project_id, request_number, request_date, week_number, description, status,
+                    project_id, request_type, entry_mode, idempotency_key, work_type, non_rab_category,
+                    request_number, request_date, week_number, description, status,
                     approved_by, approved_at, admin_notes, target_week,
                     rejection_reason, created_by, is_actualized, pm_approved_by, pm_approved_at, pm_notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ", [
-                $newProjectId, $req['request_number'], $req['request_date'], $req['week_number'], $req['description'], $req['status'],
+                $newProjectId,
+                $req['request_type'] ?? 'rab',
+                $req['entry_mode'] ?? 'detail',
+                $req['work_type'] ?? 'borongan',
+                $req['non_rab_category'] ?? null,
+                $req['request_number'], $req['request_date'], $req['week_number'], $req['description'], $req['status'],
                 $req['approved_by'], $req['approved_at'], $req['admin_notes'], $req['target_week'],
                 $req['rejection_reason'], $req['created_by'], $req['is_actualized'], $req['pm_approved_by'], $req['pm_approved_at'], $req['pm_notes']
             ]);
             $maps['requests'][$req['id']] = intval($newReqId);
-            
+
             $reqItems = dbGetAll("SELECT * FROM request_items WHERE request_id = ? ORDER BY id ASC", [$req['id']]);
             foreach ($reqItems as $ri) {
                 $newSubcatId = null;
@@ -3215,65 +2914,87 @@ function duplicateProject($sourceProjectId, $newName, $newCode, $userId) {
                     }
                     $newCatId = $maps['rab_categories'][$ri['category_id']];
                 }
+
+                // Remap subcategory_id inside subcat_details JSON if present
+                $remappedSubcatDetails = $ri['subcat_details'];
+                if (!empty($ri['subcat_details']) && hasValidSubcatDetails($ri['subcat_details'])) {
+                    $decodedSd = json_decode($ri['subcat_details'], true);
+                    if (is_array($decodedSd)) {
+                        foreach ($decodedSd as &$sdRow) {
+                            if (is_array($sdRow) && isset($sdRow['subcategory_id'])) {
+                                $oldSid = intval($sdRow['subcategory_id']);
+                                if (isset($maps['rab_subcategories'][$oldSid])) {
+                                    $sdRow['subcategory_id'] = $maps['rab_subcategories'][$oldSid];
+                                }
+                            }
+                        }
+                        unset($sdRow);
+                        $remappedSubcatDetails = json_encode($decodedSd, JSON_UNESCAPED_UNICODE);
+                    }
+                }
+
                 $newReqItemId = dbInsert("
                     INSERT INTO request_items (
                         request_id, subcategory_id, subcat_details, category_id, item_name,
-                        item_code, item_type, work_type, work_volume, work_unit, work_quantity,
+                        item_code, item_type, allocation_scope, work_type, work_volume, work_unit, work_quantity,
                         work_quantity_unit, work_duration, work_duration_unit, work_billing_unit,
                         unit, quantity, unit_price, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ", [
-                    $newReqId, $newSubcatId, $ri['subcat_details'], $newCatId, $ri['item_name'],
-                    $ri['item_code'], $ri['item_type'], $ri['work_type'] ?? 'borongan', $ri['work_volume'] ?? null, $ri['work_unit'] ?? null, $ri['work_quantity'] ?? null,
+                    $newReqId, $newSubcatId, $remappedSubcatDetails, $newCatId, $ri['item_name'],
+                    $ri['item_code'], $ri['item_type'], $ri['allocation_scope'] ?? null,
+                    $ri['work_type'] ?? 'borongan', $ri['work_volume'] ?? null, $ri['work_unit'] ?? null, $ri['work_quantity'] ?? null,
                     $ri['work_quantity_unit'] ?? null, $ri['work_duration'] ?? null, $ri['work_duration_unit'] ?? 'Hr', $ri['work_billing_unit'] ?? null,
                     $ri['unit'], $ri['quantity'], $ri['unit_price'], $ri['notes']
                 ]);
                 $maps['request_items'][$ri['id']] = intval($newReqItemId);
             }
-            
+
             $reqAtts = dbGetAll("SELECT * FROM request_attachments WHERE request_id = ? ORDER BY id ASC", [$req['id']]);
             foreach ($reqAtts as $att) {
-                $srcFile = $reqUploadDir . $att['filename'];
+                $srcFile = file_exists($reqReceiptDir . $att['filename'])
+                    ? ($reqReceiptDir . $att['filename'])
+                    : (file_exists($reqLegacyDir . $att['filename']) ? ($reqLegacyDir . $att['filename']) : null);
                 $newFilename = $att['filename'];
-                if (file_exists($srcFile)) {
+                if ($srcFile !== null) {
                     $ext = pathinfo($att['filename'], PATHINFO_EXTENSION);
-                    $newFilename = 'req_' . $newReqId . '_' . time() . '_' . rand(1000, 9999) . '.' . $ext;
-                    $destFile = $reqUploadDir . $newFilename;
+                    $newFilename = 'req_' . $newReqId . '_' . time() . '_' . rand(1000, 9999) . ($ext ? '.' . $ext : '');
+                    $destFile = $reqReceiptDir . $newFilename;
                     if (copy($srcFile, $destFile)) {
                         $createdFiles[] = $destFile;
                     } else {
                         $newFilename = $att['filename'];
                     }
                 }
-                
+
                 dbInsert("
                     INSERT INTO request_attachments (request_id, filename, original_name, file_type, file_size)
                     VALUES (?, ?, ?, ?, ?)
                 ", [$newReqId, $newFilename, $att['original_name'], $att['file_type'], $att['file_size']]);
             }
-            
+
             $actual = dbGetRow("SELECT * FROM request_actuals WHERE request_id = ?", [$req['id']]);
             if ($actual) {
+                // Reset consumed_* to 0.00 so source project FIFO history never leaks into cloned project!
                 $newActId = dbInsert("
                     INSERT INTO request_actuals (
                         request_id, remaining_upah, remaining_material, remaining_alat,
                         consumed_upah, consumed_material, consumed_alat,
                         notes_upah, notes_material, notes_alat, created_by
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 0.00, 0.00, 0.00, ?, ?, ?, ?)
                 ", [
                     $newReqId, $actual['remaining_upah'], $actual['remaining_material'], $actual['remaining_alat'],
-                    $actual['consumed_upah'], $actual['consumed_material'], $actual['consumed_alat'],
                     $actual['notes_upah'], $actual['notes_material'], $actual['notes_alat'], $actual['created_by']
                 ]);
                 $maps['request_actuals'][$actual['id']] = intval($newActId);
-                
+
                 $actAtts = dbGetAll("SELECT * FROM request_actual_attachments WHERE request_actual_id = ? ORDER BY id ASC", [$actual['id']]);
                 foreach ($actAtts as $att) {
                     $srcFile = $actUploadDir . $att['filename'];
                     $newFilename = $att['filename'];
                     if (file_exists($srcFile)) {
                         $ext = pathinfo($att['filename'], PATHINFO_EXTENSION);
-                        $newFilename = 'act_' . $newActId . '_' . time() . '_' . rand(1000, 9999) . '.' . $ext;
+                        $newFilename = 'act_' . $newActId . '_' . time() . '_' . rand(1000, 9999) . ($ext ? '.' . $ext : '');
                         $destFile = $actUploadDir . $newFilename;
                         if (copy($srcFile, $destFile)) {
                             $createdFiles[] = $destFile;
@@ -3281,7 +3002,7 @@ function duplicateProject($sourceProjectId, $newName, $newCode, $userId) {
                             $newFilename = $att['filename'];
                         }
                     }
-                    
+
                     dbInsert("
                         INSERT INTO request_actual_attachments (request_actual_id, filename, original_name, file_type, file_size)
                         VALUES (?, ?, ?, ?, ?)
@@ -3400,7 +3121,7 @@ function duplicateProject($sourceProjectId, $newName, $newCode, $userId) {
             ['table' => 'project_ahsp', 'sourceCount' => count($ahsps), 'newQuery' => "SELECT COUNT(*) as cnt FROM project_ahsp WHERE project_id = ?"],
             ['table' => 'rab_categories', 'sourceCount' => count($categories), 'newQuery' => "SELECT COUNT(*) as cnt FROM rab_categories WHERE project_id = ?"],
             ['table' => 'rab_snapshots', 'sourceCount' => count($snapshots), 'newQuery' => "SELECT COUNT(*) as cnt FROM rab_snapshots WHERE project_id = ?"],
-            ['table' => 'requests', 'sourceCount' => count($requests), 'newQuery' => "SELECT COUNT(*) as cnt FROM requests WHERE project_id = ? AND (request_type = 'rab' OR request_type IS NULL)"],
+            ['table' => 'requests', 'sourceCount' => count($requests), 'newQuery' => "SELECT COUNT(*) as cnt FROM requests WHERE project_id = ?"],
             ['table' => 'project_images', 'sourceCount' => count($images), 'newQuery' => "SELECT COUNT(*) as cnt FROM project_images WHERE project_id = ?"],
             ['table' => 'project_documents', 'sourceCount' => count($docs), 'newQuery' => "SELECT COUNT(*) as cnt FROM project_documents WHERE project_id = ?"],
         ];
@@ -3494,6 +3215,7 @@ function getProjectNonRabTransactions($projectId) {
     $projectId = intval($projectId);
     $qtyExpr = sqlRequestItemQtyExpr('reqi');
     $totalExpr = sqlRequestItemTotalExpr('reqi');
+    $nonRabCond = sqlNonRabItemCondition('req', 'reqi');
     return dbGetAll("
         SELECT req.id as request_id, req.request_number, req.request_date, req.request_date as receipt_date, req.created_at, req.target_week, req.week_number, req.description,
                u.full_name as created_by_name,
@@ -3506,7 +3228,7 @@ function getProjectNonRabTransactions($projectId) {
         FROM request_items reqi
         JOIN requests req ON reqi.request_id = req.id
         LEFT JOIN users u ON req.created_by = u.id
-        WHERE req.project_id = ? AND req.status = 'approved' AND (req.request_type = 'non_rab' OR reqi.subcategory_id IS NULL)
+        WHERE req.project_id = ? AND req.status = 'approved' AND {$nonRabCond}
         ORDER BY req.request_date DESC, req.created_at DESC, reqi.id ASC
     ", [$projectId]);
 }
@@ -3520,11 +3242,12 @@ function getProjectNonRabTransactions($projectId) {
 function getProjectNonRabActualTotal($projectId) {
     $projectId = intval($projectId);
     $totalExpr = sqlRequestItemTotalExpr('reqi');
+    $nonRabCond = sqlNonRabItemCondition('req', 'reqi');
     $row = dbGetRow("
         SELECT COALESCE(SUM({$totalExpr}), 0) as total_approved
         FROM requests req
         JOIN request_items reqi ON reqi.request_id = req.id
-        WHERE req.project_id = ? AND req.status = 'approved' AND (req.request_type = 'non_rab' OR reqi.subcategory_id IS NULL)
+        WHERE req.project_id = ? AND req.status = 'approved' AND {$nonRabCond}
     ", [$projectId]);
     return floatval($row['total_approved'] ?? 0);
 }
@@ -3539,6 +3262,7 @@ function getProjectNonRabBudgetSummary($projectId) {
     $projectId = intval($projectId);
     $categories = getNonRabCategories();
     $totalExpr = sqlRequestItemTotalExpr('reqi');
+    $nonRabCond = sqlNonRabItemCondition('req', 'reqi');
 
     // Fetch configured budgets
     $budgets = dbGetAll("SELECT * FROM project_non_rab_budgets WHERE project_id = ?", [$projectId]);
@@ -3552,7 +3276,7 @@ function getProjectNonRabBudgetSummary($projectId) {
         SELECT req.non_rab_category, COALESCE(SUM({$totalExpr}), 0) as total_approved
         FROM requests req
         JOIN request_items reqi ON reqi.request_id = req.id
-        WHERE req.project_id = ? AND req.status = 'approved' AND (req.request_type = 'non_rab' OR reqi.subcategory_id IS NULL)
+        WHERE req.project_id = ? AND req.status = 'approved' AND {$nonRabCond}
         GROUP BY req.non_rab_category
     ", [$projectId]);
     $approvedMap = [];
@@ -3565,7 +3289,7 @@ function getProjectNonRabBudgetSummary($projectId) {
         SELECT req.non_rab_category, COALESCE(SUM({$totalExpr}), 0) as total_pending
         FROM requests req
         JOIN request_items reqi ON reqi.request_id = req.id
-        WHERE req.project_id = ? AND req.status IN ('pending', 'pm_approved') AND (req.request_type = 'non_rab' OR reqi.subcategory_id IS NULL)
+        WHERE req.project_id = ? AND req.status IN ('pending', 'pm_approved') AND {$nonRabCond}
         GROUP BY req.non_rab_category
     ", [$projectId]);
     $pendingMap = [];
@@ -3634,9 +3358,16 @@ if (!function_exists('getProjectPeriodActualSpending')) {
      * Calculate actual spending in a given period for a project
      */
     function getProjectPeriodActualSpending($projectId, $startDate = null, $endDate = null) {
-        $where = "req.project_id = ? AND req.status = 'approved'";
+        $projectId = intval($projectId);
+        if (!$projectId) return 0.0;
+
+        // Direct Cost netto (after actualization) inside the date window via canonical allocation engine
+        $alloc = computeProjectAllocation($projectId, ['approved'], null, $startDate, $endDate);
+        $directNet = round(array_sum($alloc['spending']) + floatval($alloc['unallocated_overbudget']['total'] ?? 0.0), 2);
+
+        // Non-RAB inside the same date window using canonical SQL condition
+        $where = "req.project_id = ? AND req.status = 'approved' AND " . sqlNonRabItemCondition('req', 'reqi');
         $params = [$projectId];
-        
         if ($startDate) {
             $where .= " AND (DATE(COALESCE(req.request_date, req.created_at)) >= ?)";
             $params[] = $startDate;
@@ -3645,16 +3376,15 @@ if (!function_exists('getProjectPeriodActualSpending')) {
             $where .= " AND (DATE(COALESCE(req.request_date, req.created_at)) <= ?)";
             $params[] = $endDate;
         }
-        
         $totExpr = sqlRequestItemTotalExpr('reqi');
-        $row = dbGetRow("
+        $nrRow = dbGetRow("
             SELECT COALESCE(SUM($totExpr), 0) as total
             FROM request_items reqi
             JOIN requests req ON reqi.request_id = req.id
             WHERE $where
         ", $params);
-        
-        return floatval($row['total'] ?? 0);
+
+        return round($directNet + floatval($nrRow['total'] ?? 0.0), 2);
     }
 }
 
@@ -3692,7 +3422,8 @@ if (!function_exists('fetchProjectTransactions')) {
             SELECT req.id as request_id, req.request_number, req.request_type, req.non_rab_category, req.request_date, req.created_at, req.target_week, req.week_number,
                    p.id as project_id, p.name as project_name,
                    u.full_name as created_by_name,
-                   reqi.item_name, reqi.item_code, reqi.unit, ({$qtyExpr}) as quantity, reqi.unit_price, ({$totExpr}) as total_price, reqi.work_type, reqi.notes,
+                   reqi.item_name, reqi.item_code, reqi.item_type, reqi.allocation_scope, reqi.subcategory_id, reqi.subcat_details,
+                   reqi.unit, ({$qtyExpr}) as quantity, reqi.unit_price, ({$totExpr}) as total_price, reqi.work_type, reqi.notes,
                    rs.code as subcategory_code, rs.name as subcategory_name
             FROM request_items reqi
             JOIN requests req ON reqi.request_id = req.id
@@ -3707,20 +3438,23 @@ if (!function_exists('fetchProjectTransactions')) {
 
 if (!function_exists('fetchProjectComparisonData')) {
     /**
-     * Fetch Comparison data for a project
+     * Fetch Comparison data for a project (delegates actuals to Two-Pass Allocation Engine)
      */
     function fetchProjectComparisonData($projectId, $startDate = null, $endDate = null) {
+        $projectId = intval($projectId);
         $project = dbGetRow("SELECT * FROM projects WHERE id = ?", [$projectId]);
-        if (!$project) return ['items' => []];
+        if (!$project) return ['items' => [], 'unallocated_overbudget' => ['total' => 0.0]];
 
         $rabOverheadPct = getProjectOverheadProfitPct($project, 'rab');
         $rapOverheadPct = getProjectOverheadProfitPct($project, 'rap');
 
-        // Pre-calculate RAB AHSP prices dynamically
+        // Pre-calculate RAB & RAP AHSP prices dynamically
         $rabBreakdowns = batchGetAhspComponentBreakdowns($projectId);
-
-        // Pre-calculate RAP AHSP component totals dynamically
         $rapItemBreakdowns = batchGetRapItemBreakdowns($projectId);
+
+        // Two-Pass Allocation Engine for Direct Cost (includes Quick Requests + Actualization Netto)
+        $alloc = computeProjectAllocation($projectId, ['approved'], null, $startDate, $endDate);
+        $spendingMap = $alloc['spending'] ?? [];
 
         // Subcategories
         $items = dbGetAll("
@@ -3735,7 +3469,6 @@ if (!function_exists('fetchProjectComparisonData')) {
         ", [$projectId]);
 
         $outItems = [];
-        $totExpr = sqlRequestItemTotalExpr('reqi');
         foreach ($items as $item) {
             $rabBasePrice = floatval($rabBreakdowns[$item['ahsp_id']]['total'] ?? 0.0);
             $rabPriceWithOverhead = $rabBasePrice * (1 + ($rabOverheadPct / 100));
@@ -3747,25 +3480,7 @@ if (!function_exists('fetchProjectComparisonData')) {
             $rapPriceWithOverhead = $rapBasePrice * (1 + ($rapOverheadPct / 100));
             $rapTotal = $rapVol * $rapPriceWithOverhead;
 
-            // Actual with optional period
-            $actWhere = "reqi.subcategory_id = ? AND req.status = 'approved' AND req.project_id = ?";
-            $actParams = [$item['id'], $projectId];
-            if ($startDate) {
-                $actWhere .= " AND DATE(req.created_at) >= ?";
-                $actParams[] = $startDate;
-            }
-            if ($endDate) {
-                $actWhere .= " AND DATE(req.created_at) <= ?";
-                $actParams[] = $endDate;
-            }
-
-            $actRow = dbGetRow("
-                SELECT COALESCE(SUM($totExpr), 0) as total
-                FROM request_items reqi
-                JOIN requests req ON reqi.request_id = req.id
-                WHERE $actWhere
-            ", $actParams);
-            $actTotal = floatval($actRow['total'] ?? 0);
+            $actTotal = floatval($spendingMap[intval($item['id'])] ?? 0.0);
 
             $outItems[] = [
                 'id' => $item['id'],
@@ -3784,7 +3499,10 @@ if (!function_exists('fetchProjectComparisonData')) {
             ];
         }
 
-        return ['items' => $outItems];
+        return [
+            'items' => $outItems,
+            'unallocated_overbudget' => $alloc['unallocated_overbudget'] ?? ['total' => 0.0],
+        ];
     }
 }
 

@@ -13,32 +13,32 @@ $ppnPct = floatval($project['ppn_percentage'] ?? 11);
 $rapOverheadPct = getProjectOverheadProfitPct($project, 'rap');
 $rabOverheadPct = getProjectOverheadProfitPct($project, 'rab');
 
-// 1. Synchronize & Load Spending Data
-$syncedProgress = syncProjectWeeklyProgress($projectId, true);
+// 1. Canonical Financial Summary & Two-Pass Allocation Data (Detail + Quick + Actualization Netto)
+$finSummary = computeProjectFinancialSummary(intval($projectId));
+$syncedProgress = $finSummary['allocation'] ?? syncProjectWeeklyProgress($projectId, true);
 $batchActualSpending = $syncedProgress['spending'] ?? [];
 $batchActualBreakdown = $syncedProgress['breakdown'] ?? [];
 $weeklyData = $syncedProgress['weekly'] ?? [];
+$unallocatedOverbudget = $syncedProgress['unallocated_overbudget'] ?? ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0, 'total' => 0.0];
+$unallocatedWeekly = $syncedProgress['unallocated_weekly'] ?? [];
 
-// Calculate Cost Breakdown (Upah, Material, Alat)
-$totalActualUpah = 0.0;
-$totalActualMaterial = 0.0;
-$totalActualAlat = 0.0;
-foreach ($batchActualBreakdown as $subId => $b) {
-    $totalActualUpah += floatval($b['upah'] ?? 0.0);
-    $totalActualMaterial += floatval($b['material'] ?? 0.0);
-    $totalActualAlat += floatval($b['alat'] ?? 0.0);
-}
+// Cost Breakdown Excl. PPN (includes both allocated & unallocated Direct Cost!)
+$directByComp = $finSummary['direct_by_component'] ?? ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
+$totalActualUpah = floatval($directByComp['upah'] ?? 0.0);
+$totalActualMaterial = floatval($directByComp['material'] ?? 0.0);
+$totalActualAlat = floatval($directByComp['alat'] ?? 0.0);
 
 // Biaya Lain-Lain / Non-RAB
-$totalNonRabActual = floatval(getProjectNonRabActualTotal($projectId));
+$totalNonRabActual = floatval($finSummary['non_rab_actual_excl_ppn'] ?? getProjectNonRabActualTotal($projectId));
 $nonRabTransactions = getProjectNonRabTransactions($projectId);
 
-// Financial Totals
-$totalRealisasiNet = $totalActualUpah + $totalActualMaterial + $totalActualAlat + $totalNonRabActual;
-$totalRealisasiWithPpn = ceil(($totalRealisasiNet * (1 + ($ppnPct / 100))) / 10) * 10;
-// Note: $rabTotal, $rapTotal, $actualTotal, and $sisaAnggaran are precomputed in view.php
-$effectiveActualTotal = ($actualTotal > 0) ? $actualTotal : $totalRealisasiWithPpn;
-$effectiveSisaAnggaran = $rapTotal - $effectiveActualTotal;
+// Financial Totals (Inc. PPN Rounded — 100% identical to view.php & actual.php)
+$rabTotal = floatval($finSummary['rab_inc_ppn_rounded'] ?? $rabTotal);
+$rapTotal = floatval($finSummary['rap_inc_ppn_rounded'] ?? $rapTotal);
+$totalRealisasiNet = floatval($finSummary['grand_actual_excl_ppn'] ?? ($totalActualUpah + $totalActualMaterial + $totalActualAlat + $totalNonRabActual));
+$totalRealisasiWithPpn = floatval($finSummary['grand_actual_inc_ppn_rounded'] ?? 0.0);
+$effectiveActualTotal = $totalRealisasiWithPpn;
+$effectiveSisaAnggaran = floatval($finSummary['sisa_rap_inc_ppn_rounded'] ?? ($rapTotal - $effectiveActualTotal));
 $penyerapanPct = ($rapTotal > 0) ? min(round(($effectiveActualTotal / $rapTotal) * 100, 1), 999) : 0;
 $penghematanRapRab = $rabTotal - $rapTotal;
 $marginRapRabPct = ($rabTotal > 0) ? round(($penghematanRapRab / $rabTotal) * 100, 1) : 0;
@@ -89,9 +89,18 @@ foreach ($categories as $cat) {
     $categoryChartActual[] = round($catActualWithPpn);
 }
 
+// Append neutral "Realisasi Tanpa Pagu RAP" bar ONLY if unallocated_overbudget.total > 0
+$unallocTotal = floatval($unallocatedOverbudget['total'] ?? 0.0);
+if ($unallocTotal > 0.004) {
+    $unallocWithPpn = ceil(round($unallocTotal * (1 + ($ppnPct / 100)), 2) / 10) * 10;
+    $categoryChartLabels[] = 'Realisasi Tanpa Pagu RAP';
+    $categoryChartRap[] = 0;
+    $categoryChartActual[] = round($unallocWithPpn);
+}
+
 // Append Non-RAB to category comparison if present
 if ($totalNonRabActual > 0) {
-    $nonRabWithPpn = ceil(($totalNonRabActual * (1 + ($ppnPct / 100))) / 10) * 10;
+    $nonRabWithPpn = ceil(round($totalNonRabActual * (1 + ($ppnPct / 100)), 2) / 10) * 10;
     $categoryChartLabels[] = 'Lain-Lain (Non-RAB)';
     $categoryChartRap[] = 0;
     $categoryChartActual[] = round($nonRabWithPpn);
@@ -127,6 +136,20 @@ foreach ($weeklyData as $subId => $weeks) {
             $weeklyTrend[$wNum]['amount'] += $wAmt;
         }
     }
+}
+
+// Also populate weekly amounts from unallocated_weekly (when T_proj = 0)
+foreach ($unallocatedWeekly as $wNum => $wValues) {
+    $wAmt = floatval($wValues['total'] ?? 0.0);
+    if ($wAmt <= 0) continue;
+    if (!isset($weeklyTrend[$wNum])) {
+        $weeklyTrend[$wNum] = [
+            'label' => 'M-' . $wNum,
+            'full_label' => 'Minggu ' . $wNum,
+            'amount' => 0.0
+        ];
+    }
+    $weeklyTrend[$wNum]['amount'] += $wAmt;
 }
 
 // Also populate weekly amounts from Non-RAB transactions
@@ -198,19 +221,44 @@ foreach ($reqStatusRows as $r) {
     $reqStatusColors[] = $conf['color'];
 }
 
-// 5. Top 5 Subcategories Spending
-$topSpendingItems = dbGetAll("
-    SELECT rs.code as subcategory_code, rs.name as subcategory_name, rc.name as category_name,
-           COALESCE(SUM($itemTotalSql), 0) as total_spending
-    FROM request_items reqi
-    JOIN requests req ON reqi.request_id = req.id
-    JOIN rab_subcategories rs ON reqi.subcategory_id = rs.id
-    JOIN rab_categories rc ON rs.category_id = rc.id
-    WHERE req.project_id = ? AND req.status = 'approved'
-    GROUP BY rs.id
-    ORDER BY total_spending DESC
-    LIMIT 5
-", [$projectId]);
+// 5. Top 5 Subcategories Spending (from Two-Pass Allocation Engine: Detail + Quick netto!)
+$topSpendingItems = [];
+if (!empty($batchActualSpending)) {
+    $subMetaRows = dbGetAll("
+        SELECT rs.id, rs.code as subcategory_code, rs.name as subcategory_name, rc.name as category_name
+        FROM rab_subcategories rs
+        JOIN rab_categories rc ON rs.category_id = rc.id
+        WHERE rc.project_id = ?
+    ", [$projectId]);
+    $subMetaMap = [];
+    foreach ($subMetaRows as $sm) {
+        $subMetaMap[intval($sm['id'])] = $sm;
+    }
+    foreach ($batchActualSpending as $sid => $spendAmt) {
+        $spendVal = round(floatval($spendAmt), 2);
+        if ($spendVal <= 0) continue;
+        $meta = $subMetaMap[intval($sid)] ?? null;
+        if (!$meta) continue;
+        $topSpendingItems[] = [
+            'subcategory_code' => $meta['subcategory_code'],
+            'subcategory_name' => $meta['subcategory_name'],
+            'category_name' => $meta['category_name'],
+            'total_spending' => $spendVal,
+        ];
+    }
+}
+if ($unallocTotal > 0.004) {
+    $topSpendingItems[] = [
+        'subcategory_code' => '-',
+        'subcategory_name' => 'Realisasi Tanpa Pagu RAP',
+        'category_name' => 'Biaya Langsung Proyek',
+        'total_spending' => round($unallocTotal, 2),
+    ];
+}
+usort($topSpendingItems, function ($a, $b) {
+    return $b['total_spending'] <=> $a['total_spending'];
+});
+$topSpendingItems = array_slice($topSpendingItems, 0, 5);
 ?>
 
 <!-- ApexCharts CSS -->

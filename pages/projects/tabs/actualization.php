@@ -17,6 +17,8 @@ $canApprove = hasPermission('requests.approve');
 $isAdmin = hasPermission('projects.edit');
 
 // Fetch all approved requests for this project
+$actDetailScopeSql = sqlAllocationScopeExpr('r', 'reqi_d');
+$actDirectCondSql = sqlDirectCostItemCondition('r', 'reqi_dc');
 $approvedRequests = dbGetAll("
     SELECT r.*, u.full_name as created_by_name,
            ua.full_name as approved_by_name,
@@ -26,7 +28,9 @@ $approvedRequests = dbGetAll("
            ra.created_at as actualized_at, ra.updated_at as actualized_updated_at,
            uact.full_name as actualized_by_name,
            (SELECT COALESCE(SUM(" . sqlRequestItemTotalExpr('reqi') . "), 0) FROM request_items reqi WHERE reqi.request_id = r.id) as total_amount,
-           (SELECT COUNT(*) FROM request_actual_attachments raa WHERE raa.request_actual_id = ra.id) as attachment_count
+           (SELECT COUNT(*) FROM request_actual_attachments raa WHERE raa.request_actual_id = ra.id) as attachment_count,
+           EXISTS(SELECT 1 FROM request_items reqi_d WHERE reqi_d.request_id = r.id AND ({$actDetailScopeSql}) = 'detail_rap') as has_detail_rap,
+           EXISTS(SELECT 1 FROM request_items reqi_dc WHERE reqi_dc.request_id = r.id AND ({$actDirectCondSql})) as has_direct_cost
     FROM requests r
     LEFT JOIN users u ON r.created_by = u.id
     LEFT JOIN users ua ON r.approved_by = ua.id
@@ -47,9 +51,9 @@ $countLangsung = 0;
 foreach ($approvedRequests as $reqRow) {
     $rowTotal = floatval($reqRow['total_amount']);
     $summaryTotalApproved += $rowTotal;
-    $isNonRab = ($reqRow['request_type'] ?? 'rab') === 'non_rab';
+    $isPureNonRab = empty($reqRow['has_direct_cost']);
 
-    if ($isNonRab) {
+    if ($isPureNonRab) {
         $countLangsung++;
         $summaryTotalDibelanjakan += $rowTotal;
     } else {
@@ -198,7 +202,8 @@ $totalUnconsumedSisa = floatval($sisaData['total_unconsumed'] ?? 0);
                 </thead>
                 <tbody>
                     <?php foreach ($approvedRequests as $appReq): 
-                        $isNonRab = ($appReq['request_type'] ?? 'rab') === 'non_rab';
+                        $isNonRab = empty($appReq['has_direct_cost']);
+                        $hasDetailRap = !empty($appReq['has_detail_rap']);
                         $isActualized = !empty($appReq['is_actualized']) && !empty($appReq['actual_id']);
                         $reqTotal = floatval($appReq['total_amount']);
                         $rowSisa = $isActualized ? (floatval($appReq['remaining_upah']) + floatval($appReq['remaining_material']) + floatval($appReq['remaining_alat'])) : 0;
@@ -212,7 +217,7 @@ $totalUnconsumedSisa = floatval($sisaData['total_unconsumed'] ?? 0);
                             </a>
                             <?php if ($isNonRab): ?>
                             <br><span class="badge text-white font-size-10" style="background-color: #6f42c1;">Biaya Lain-Lain</span>
-                            <?php else: ?>
+                            <?php elseif ($hasDetailRap): ?>
                             <br><span class="badge bg-light text-secondary font-size-10"><?= strtoupper($appReq['work_type'] ?? 'borongan') ?></span>
                             <?php endif; ?>
                         </td>
@@ -301,6 +306,7 @@ $totalUnconsumedSisa = floatval($sisaData['total_unconsumed'] ?? 0);
                 </div>
 
                 <form id="actualModalForm" enctype="multipart/form-data" style="display: none;">
+                    <?= csrfField() ?>
                     <input type="hidden" name="action" value="save_actualization_tab">
                     <input type="hidden" name="project_id" value="<?= $projectId ?>">
                     <input type="hidden" name="request_id" id="modalReqId" value="">

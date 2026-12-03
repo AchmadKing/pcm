@@ -298,6 +298,49 @@ foreach ($categories as $cat) {
     $grandSelisih += $catSelisih;
 }
 
+// Append neutral "Realisasi Tanpa Pagu RAP" row ONLY when unallocated_overbudget.total > 0 (T_proj = 0)
+$unallocOver = $syncedProgress['unallocated_overbudget'] ?? ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0, 'total' => 0.0];
+$unallocWeekly = $syncedProgress['unallocated_weekly'] ?? [];
+if (floatval($unallocOver['total'] ?? 0.0) > 0.004) {
+    $uUpah = floatval($unallocOver['upah'] ?? 0.0);
+    $uMat = floatval($unallocOver['material'] ?? 0.0);
+    $uAlat = floatval($unallocOver['alat'] ?? 0.0);
+    $uTot = floatval($unallocOver['total'] ?? 0.0);
+
+    $unallocRow = [
+        '-',
+        'Realisasi Tanpa Pagu RAP',
+        'ls',
+        '0,00',
+        number_format($uUpah, 2, ',', '.'),
+        number_format($uMat, 2, ',', '.'),
+        number_format($uAlat, 2, ',', '.'),
+        number_format($uTot, 2, ',', '.'),
+        number_format(-$uTot, 2, ',', '.'),
+        '-'
+    ];
+    if ($showWeeklyColumns) {
+        foreach ($weeklyRanges as $week) {
+            $weekNum = $week['week_number'];
+            $wVal = floatval($unallocWeekly[$weekNum]['total'] ?? 0.0);
+            $unallocRow[] = number_format($wVal, 2, ',', '.');
+            $unallocRow[] = '-';
+            if (!isset($weeklyGrandTotals[$weekNum])) {
+                $weeklyGrandTotals[$weekNum] = 0;
+            }
+            $weeklyGrandTotals[$weekNum] += $wVal;
+        }
+    }
+    fputcsv($output, $unallocRow, ';');
+    fputcsv($output, [''], ';');
+
+    $grandActualUpah += $uUpah;
+    $grandActualMaterial += $uMat;
+    $grandActualAlat += $uAlat;
+    $grandActualTotal += $uTot;
+    $grandSelisih -= $uTot;
+}
+
 // Automatically append "Lain-Lain" category at the bottom if there are approved Non-RAB transactions
 $nonRabTx = getProjectNonRabTransactions($projectId);
 if (!empty($nonRabTx)) {
@@ -416,12 +459,12 @@ if ($showWeeklyColumns) {
 
 fputcsv($output, $grandTotalRow, ';');
 
-// PPN & Rounding
+// PPN & Rounding (aligned with computeProjectFinancialSummary)
 $ppnPct = floatval($project['ppn_percentage'] ?? 11);
-$ppnTarget = $grandTargetTotal * ($ppnPct / 100);
-$ppnActual = $grandActualTotal * ($ppnPct / 100);
-$totalTargetWithPpn = $grandTargetTotal + $ppnTarget;
-$totalActualWithPpn = $grandActualTotal + $ppnActual;
+$ppnTarget = round($grandTargetTotal * ($ppnPct / 100), 2);
+$ppnActual = round($grandActualTotal * ($ppnPct / 100), 2);
+$totalTargetWithPpn = round($grandTargetTotal + $ppnTarget, 2);
+$totalActualWithPpn = round($grandActualTotal + $ppnActual, 2);
 $totalTargetRounded = ceil($totalTargetWithPpn / 10) * 10;
 $totalActualRounded = ceil($totalActualWithPpn / 10) * 10;
 

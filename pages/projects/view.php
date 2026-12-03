@@ -7,70 +7,91 @@
 // AJAX Handler: Weekly Detail Modal - returns FULL request details for a specific week+subcategory
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'weekly_detail') {
     require_once __DIR__ . '/../../config/database.php';
+    require_once __DIR__ . '/../../includes/auth.php';
     require_once __DIR__ . '/../../includes/functions.php';
-    
+
+    requireLogin();
     header('Content-Type: application/json');
     $pId = intval($_GET['project_id'] ?? $_GET['id'] ?? 0);
-    $subId = intval($_GET['subcategory_id'] ?? 0);
+    $subId = intval($_GET['subcategory_id'] ?? -1);
     $weekNum = intval($_GET['week_number'] ?? 0);
-    
-    if (!$pId || !$subId || !$weekNum) {
+
+    if (!$pId || $subId < 0 || !$weekNum) {
         echo json_encode(['error' => 'Parameter tidak lengkap']);
         exit;
     }
-    
-    $requests = dbGetAll("
-        SELECT req.id, req.request_number, req.request_date, req.description, req.status,
-               req.target_week, req.week_number,
-               req.admin_notes, req.approved_at, req.created_at,
-               req.pm_notes, req.pm_approved_at,
-               u.full_name as created_by_name,
-               ua.full_name as approved_by_name,
-               upm.full_name as pm_approved_by_name
-        FROM requests req
-        JOIN request_items reqi ON reqi.request_id = req.id
-        LEFT JOIN users u ON req.created_by = u.id
-        LEFT JOIN users ua ON req.approved_by = ua.id
-        LEFT JOIN users upm ON req.pm_approved_by = upm.id
-        WHERE req.project_id = ? 
-          AND req.status = 'approved'
-          AND (req.target_week = ? OR (req.target_week IS NULL AND req.week_number = ?))
-          AND (reqi.subcategory_id = ? OR reqi.subcat_details LIKE ?)
-        GROUP BY req.id
-        ORDER BY req.created_at ASC
-    ", [$pId, $weekNum, $weekNum, $subId, '%"subcategory_id":' . $subId . '%']);
-    
-    // For each request, get items, actuals, and attachments
+
+    if (!canAccessProject($pId)) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Anda tidak memiliki akses ke proyek ini']);
+        exit;
+    }
+
+    // Collect allocated request IDs from Two-Pass Allocation Engine (includes Detail + Quick!)
+    $synced = syncProjectWeeklyProgress($pId);
+    $allocReqIds = ($subId === 0)
+        ? array_map('intval', $synced['unallocated_weekly_req_ids'][$weekNum] ?? [])
+        : array_map('intval', $synced['weekly_req_ids'][$subId][$weekNum] ?? []);
+
+    // Also include direct legacy matches when $subId > 0
+    if ($subId > 0) {
+        $directMatchRows = dbGetAll("
+            SELECT DISTINCT req.id
+            FROM requests req
+            JOIN request_items reqi ON reqi.request_id = req.id
+            WHERE req.project_id = ?
+              AND req.status = 'approved'
+              AND (req.target_week = ? OR (req.target_week IS NULL AND req.week_number = ?))
+              AND (reqi.subcategory_id = ? OR reqi.subcat_details LIKE ?)
+        ", [$pId, $weekNum, $weekNum, $subId, '%"subcategory_id":' . $subId . '%']);
+        foreach ($directMatchRows as $dm) {
+            $allocReqIds[] = intval($dm['id']);
+        }
+    }
+
+    $allocReqIds = array_values(array_unique(array_filter($allocReqIds, function ($v) { return $v > 0; })));
+    $requests = [];
+    if (!empty($allocReqIds)) {
+        $ph = implode(',', array_fill(0, count($allocReqIds), '?'));
+        $requests = dbGetAll("
+            SELECT req.id, req.request_number, req.request_type, req.request_date, req.description, req.status,
+                   req.target_week, req.week_number,
+                   req.admin_notes, req.approved_at, req.created_at,
+                   req.pm_notes, req.pm_approved_at,
+                   u.full_name as created_by_name,
+                   ua.full_name as approved_by_name,
+                   upm.full_name as pm_approved_by_name
+            FROM requests req
+            LEFT JOIN users u ON req.created_by = u.id
+            LEFT JOIN users ua ON req.approved_by = ua.id
+            LEFT JOIN users upm ON req.pm_approved_by = upm.id
+            WHERE req.project_id = ? AND req.id IN ({$ph})
+            ORDER BY req.created_at ASC, req.id ASC
+        ", array_merge([$pId], $allocReqIds));
+    }
+
+    // For each request, get items, authoritative Direct Cost cat_totals, actuals, and attachments
     $qtyExpr = sqlRequestItemQtyExpr('reqi');
     $totExpr = sqlRequestItemTotalExpr('reqi');
     foreach ($requests as &$req) {
-        // Items
         $req['items'] = dbGetAll("
             SELECT reqi.*, ({$qtyExpr}) as quantity, ({$totExpr}) as total_price, rs.code as subcategory_code, rs.name as subcategory_name
             FROM request_items reqi
             LEFT JOIN rab_subcategories rs ON reqi.subcategory_id = rs.id
             WHERE reqi.request_id = ?
-            ORDER BY rs.code, reqi.item_name
+            ORDER BY CASE WHEN reqi.subcategory_id IS NULL THEN 1 ELSE 0 END, rs.code, reqi.id ASC
         ", [$req['id']]);
-        
+
         $req['total_amount'] = array_sum(array_column($req['items'], 'total_price'));
-        
-        // Category totals for actuals comparison
-        $catTotalsRows = dbGetAll("
-            SELECT COALESCE(pi.category, reqi.item_type, 'other') as item_category,
-                   SUM({$totExpr}) as total
-            FROM request_items reqi
-            LEFT JOIN project_items pi ON pi.item_code = reqi.item_code AND pi.project_id = ?
-            WHERE reqi.request_id = ?
-            GROUP BY item_category
-        ", [$pId, $req['id']]);
-        
-        $req['cat_totals'] = ['upah' => 0, 'material' => 0, 'alat' => 0];
-        foreach ($catTotalsRows as $row) {
-            $c = $row['item_category'] ?? '';
-            if (isset($req['cat_totals'][$c])) $req['cat_totals'][$c] = floatval($row['total']);
-        }
-        
+
+        // Direct Cost category totals (excludes Non-RAB 100%)
+        $directNeed = computeRequestDirectNeedCents(getDB(), $pId, intval($req['id']), (string)($req['request_type'] ?? 'rab'));
+        $req['cat_totals'] = [
+            'upah' => round(($directNeed['need_cents']['upah'] ?? 0) / 100, 2),
+            'material' => round(($directNeed['need_cents']['material'] ?? 0) / 100, 2),
+            'alat' => round(($directNeed['need_cents']['alat'] ?? 0) / 100, 2),
+        ];
+
         // Actuals
         $actual = dbGetRow("
             SELECT ra.*, u.full_name as actual_created_by_name
@@ -78,10 +99,10 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'weekly_detail') {
             LEFT JOIN users u ON ra.created_by = u.id
             WHERE ra.request_id = ?
         ", [$req['id']]);
-        
+
         $req['actuals'] = $actual ?: null;
-        
-        // Attachments (only if actuals exist)
+
+        // Attachments (actualization attachments)
         $req['attachments'] = [];
         if ($actual) {
             $req['attachments'] = dbGetAll("
@@ -93,34 +114,43 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'weekly_detail') {
         }
     }
     unset($req);
-    
+
     echo json_encode(['data' => $requests]);
     exit;
 }
 
-// AJAX Handler: Non-RAB Detail Modal - returns requests & items for Non-RAB category
+// AJAX Handler: Non-RAB Detail Modal - returns requests & Non-RAB items (supports pure non_rab & mixed!)
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'non_rab_detail') {
     require_once __DIR__ . '/../../config/database.php';
+    require_once __DIR__ . '/../../includes/auth.php';
     require_once __DIR__ . '/../../includes/functions.php';
-    
+
+    requireLogin();
     header('Content-Type: application/json');
     $pId = intval($_GET['project_id'] ?? $_GET['id'] ?? 0);
     $category = trim($_GET['category'] ?? '');
-    
+
     if (!$pId) {
         echo json_encode(['error' => 'Parameter tidak lengkap']);
         exit;
     }
-    
-    $where = "req.project_id = ? AND req.request_type = 'non_rab' AND req.status = 'approved'";
+
+    if (!canAccessProject($pId)) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Anda tidak memiliki akses ke proyek ini']);
+        exit;
+    }
+
+    $nonRabCond = sqlNonRabItemCondition('req', 'reqi');
+    $where = "req.project_id = ? AND req.status = 'approved' AND {$nonRabCond}";
     $params = [$pId];
     if ($category) {
         $where .= " AND req.non_rab_category = ?";
         $params[] = $category;
     }
-    
+
     $requests = dbGetAll("
-        SELECT req.id, req.request_number, req.request_date, req.non_rab_category, req.description, req.status,
+        SELECT DISTINCT req.id, req.request_number, req.request_type, req.request_date, req.non_rab_category, req.description, req.status,
                req.target_week, req.week_number,
                req.admin_notes, req.approved_at, req.created_at,
                req.pm_notes, req.pm_approved_at,
@@ -128,36 +158,40 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'non_rab_detail') {
                ua.full_name as approved_by_name,
                upm.full_name as pm_approved_by_name
         FROM requests req
+        JOIN request_items reqi ON reqi.request_id = req.id
         LEFT JOIN users u ON req.created_by = u.id
         LEFT JOIN users ua ON req.approved_by = ua.id
         LEFT JOIN users upm ON req.pm_approved_by = upm.id
-        WHERE $where
+        WHERE {$where}
         ORDER BY req.created_at DESC
     ", $params);
-    
+
     $categories = getNonRabCategories();
-    
+
     foreach ($requests as &$req) {
-        $req['category_name'] = $categories[$req['non_rab_category']] ?? $req['non_rab_category'];
-        $req['items'] = dbGetAll("
+        $req['category_name'] = $categories[$req['non_rab_category']] ?? ($req['non_rab_category'] ?: 'Lain-lain');
+        $allReqItems = dbGetAll("
             SELECT reqi.*
             FROM request_items reqi
             WHERE reqi.request_id = ?
             ORDER BY reqi.id ASC
         ", [$req['id']]);
-        
+
+        $nrItems = [];
         $reqTotal = 0;
-        foreach ($req['items'] as &$it) {
+        foreach ($allReqItems as $it) {
+            if (!isRequestItemNonRab($it, $req['request_type'] ?? 'rab')) continue;
             $itTotal = getRequestItemTotal($it);
             $it['quantity'] = getRequestItemEffectiveQty($it);
             $it['subtotal'] = $itTotal;
             $reqTotal += $itTotal;
+            $nrItems[] = $it;
         }
-        unset($it);
+        $req['items'] = $nrItems;
         $req['total_amount'] = $reqTotal;
     }
     unset($req);
-    
+
     echo json_encode(['data' => $requests]);
     exit;
 }
@@ -1210,9 +1244,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
 // Handle Delete Request
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete_request') {
+    requireCsrfToken();
     $projectId = intval($_GET['id'] ?? $_POST['project_id'] ?? 0);
     
-    if (!hasPermission('requests.delete')) {
+    if (!hasPermission('requests.delete') || !canAccessProject($projectId)) {
         setFlash('error', 'Anda tidak memiliki hak akses untuk menghapus pengajuan!');
         header('Location: view.php?id=' . $projectId . '&tab=requests');
         exit;
@@ -1221,8 +1256,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     $reqId = intval($_POST['request_id'] ?? 0);
     $req = dbGetRow("SELECT id, request_number, project_id FROM requests WHERE id = ? AND project_id = ?", [$reqId, $projectId]);
     if ($req) {
-        deleteRequest($reqId);
-        setFlash('success', 'Pengajuan ' . ($req['request_number'] ?: 'REQ-' . $req['id']) . ' berhasil dihapus.');
+        $delOk = deleteRequest($reqId);
+        if ($delOk) {
+            setFlash('success', 'Pengajuan ' . ($req['request_number'] ?: 'REQ-' . $req['id']) . ' berhasil dihapus.');
+        } else {
+            setFlash('error', $GLOBALS['last_delete_request_error'] ?? 'Gagal menghapus pengajuan.');
+        }
     } else {
         setFlash('error', 'Pengajuan tidak ditemukan.');
     }
@@ -1727,71 +1766,23 @@ try {
     $rabBaseTotal = 0;
 }
 
-// Apply overhead and PPN to get rounded total
+// Canonical Financial Summary (Single Source of Truth: RAB, RAP, Netto Actualization, Inc. PPN Rounded)
 $rabOverheadPct = getProjectOverheadProfitPct($project, 'rab');
+$rapOverheadPct = getProjectOverheadProfitPct($project, 'rap');
 $ppnPct = floatval($project['ppn_percentage'] ?? 11);
 
-$rabWithOverhead = $rabBaseTotal * (1 + ($rabOverheadPct / 100));
-$rabPpn = $rabWithOverhead * ($ppnPct / 100);
-$rabTotal = ceil(($rabWithOverhead + $rabPpn) / 10) * 10;
+$projectFinSummary = computeProjectFinancialSummary(intval($projectId));
+$rabWithOverhead = floatval($projectFinSummary['rab_excl_ppn'] ?? 0);
+$rabPpn = floatval($projectFinSummary['rab_ppn'] ?? 0);
+$rabTotal = floatval($projectFinSummary['rab_inc_ppn_rounded'] ?? 0);
 
-// RAP Summary - base total dynamically from RAP helper
-$rapBaseTotal = 0;
-try {
-    $rapUnitPrices = batchGetRapItemUnitPrices($projectId);
+$rapWithOverhead = floatval($projectFinSummary['rap_excl_ppn'] ?? 0);
+$rapPpn = floatval($projectFinSummary['rap_ppn'] ?? 0);
+$rapTotal = floatval($projectFinSummary['rap_inc_ppn_rounded'] ?? 0);
 
-    $rapItemsRows = dbGetAll("
-        SELECT rap.subcategory_id, rap.volume
-        FROM rap_items rap
-        JOIN rab_subcategories rs ON rap.subcategory_id = rs.id
-        JOIN rab_categories rc ON rs.category_id = rc.id
-        WHERE rc.project_id = ?
-    ", [$projectId]);
-
-    foreach ($rapItemsRows as $r) {
-        $vol = floatval($r['volume']);
-        $subId = intval($r['subcategory_id']);
-        $unitPrice = floatval($rapUnitPrices[$subId] ?? 0.0);
-        $rapBaseTotal += ($vol * $unitPrice);
-    }
-} catch (Throwable $e) {
-    error_log("RAP summary error for project $projectId: " . $e->getMessage());
-    $rapBaseTotal = 0;
-}
-
-// RAP total with overhead and PPN
-$rapOverheadPct = getProjectOverheadProfitPct($project, 'rap');
-$rapWithOverhead = $rapBaseTotal * (1 + ($rapOverheadPct / 100));
-$rapPpn = $rapWithOverhead * ($ppnPct / 100);
-$rapTotal = ceil(($rapWithOverhead + $rapPpn) / 10) * 10;
-
-// Actual Spending (Matches actual.php logic)
-$actualBaseTotal = 0;
-try {
-    $itemTotalSql = sqlRequestItemTotalExpr('reqi');
-    $actualBaseTotal = floatval(dbGetRow("
-        SELECT COALESCE(SUM({$itemTotalSql}), 0) as total
-        FROM request_items reqi
-        JOIN requests req ON reqi.request_id = req.id
-        WHERE req.project_id = ? AND req.status = 'approved'
-    ", [$projectId])['total'] ?? 0);
-} catch (Throwable $e) {
-    // Fallback if work_type column does not exist on request_items
-    try {
-        $actualBaseTotal = floatval(dbGetRow("
-            SELECT COALESCE(SUM(reqi.quantity * reqi.unit_price), 0) as total
-            FROM request_items reqi
-            JOIN requests req ON reqi.request_id = req.id
-            WHERE req.project_id = ? AND req.status = 'approved'
-        ", [$projectId])['total'] ?? 0);
-    } catch (Throwable $e2) {
-        $actualBaseTotal = 0;
-    }
-}
-
-// Actual total with PPN and rounding
-$actualPpn = $actualBaseTotal * ($ppnPct / 100);
-$actualTotal = ceil(($actualBaseTotal + $actualPpn) / 10) * 10;
+$actualBaseTotal = floatval($projectFinSummary['grand_actual_excl_ppn'] ?? 0);
+$actualPpn = floatval($projectFinSummary['grand_actual_ppn'] ?? 0);
+$actualTotal = floatval($projectFinSummary['grand_actual_inc_ppn_rounded'] ?? 0);
 
 // Pending Requests (pending PM review or pending final Admin approval)
 $pendingRequests = 0;
@@ -1801,16 +1792,24 @@ try {
     $pendingRequests = 0;
 }
 
-// Unactualized approved requests count
+// Unactualized approved Direct Cost requests count (supports both Detail & Quick)
 $unactualizedCount = 0;
 try {
-    $unactualizedCount = dbGetRow("SELECT COUNT(*) as cnt FROM requests WHERE project_id = ? AND status = 'approved' AND (is_actualized = 0 OR is_actualized IS NULL) AND (request_type IN ('rab', 'mixed') OR request_type IS NULL)", [$projectId])['cnt'] ?? 0;
+    $dcCond = sqlDirectCostItemCondition('r', 'reqi');
+    $unactualizedCount = dbGetRow("
+        SELECT COUNT(*) as cnt
+        FROM requests r
+        WHERE r.project_id = ?
+          AND r.status = 'approved'
+          AND (r.is_actualized = 0 OR r.is_actualized IS NULL)
+          AND EXISTS (SELECT 1 FROM request_items reqi WHERE reqi.request_id = r.id AND {$dcCond})
+    ", [$projectId])['cnt'] ?? 0;
 } catch (Throwable $e) {
     $unactualizedCount = 0;
 }
 
-// Sisa Anggaran = RAP Total - Actual
-$sisaAnggaran = $rapTotal - $actualTotal;
+// Sisa Anggaran = RAP Total (Inc. PPN Rounded) - Actual (Netto Inc. PPN Rounded)
+$sisaAnggaran = floatval($projectFinSummary['sisa_rap_inc_ppn_rounded'] ?? ($rapTotal - $actualTotal));
 
 $pageTitle = $project['name'];
 require_once __DIR__ . '/../../includes/header.php';

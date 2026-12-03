@@ -277,9 +277,10 @@ $canManageTeam = ($project['status'] === 'on_progress');
                         <i class="mdi mdi-calculator"></i> Kalkulator Tenaga Kerja
                     </button>
                     <?php if ($canMakeRequest && !$isLocked): ?>
-                    <a href="<?= $baseUrl ?>/pages/requests/create.php?project_id=<?= $projectId ?>&return_url=<?= urlencode($_SERVER['REQUEST_URI'] ?? '') ?>" class="btn btn-sm btn-success py-0 px-2">
+                    <button type="button" class="btn btn-sm btn-success py-0 px-2"
+                            onclick="openRequestModeModal(<?= intval($projectId) ?>, <?= htmlspecialchars(json_encode($_SERVER['REQUEST_URI'] ?? ''), ENT_QUOTES, 'UTF-8') ?>)">
                         <i class="mdi mdi-plus"></i> Buat Pengajuan
-                    </a>
+                    </button>
                     <?php endif; ?>
                 </div>
             </div>
@@ -525,6 +526,12 @@ function confirmDeleteRequest(reqId, reqNumber) {
         idInput.name = 'request_id';
         idInput.value = reqId;
         form.appendChild(idInput);
+
+        var csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden';
+        csrfInput.name = 'csrf_token';
+        csrfInput.value = <?= json_encode(getCsrfToken()) ?>;
+        form.appendChild(csrfInput);
         
         document.body.appendChild(form);
         form.submit();
@@ -543,4 +550,5 @@ function confirmDeleteRequest(reqId, reqNumber) {
 </script>
 <?php endif; ?>
 
+<?php require_once __DIR__ . '/../../requests/partials/modal_request_mode.php'; ?>
 <?php require_once __DIR__ . '/../../requests/partials/modal_labor_calculator.php'; ?>

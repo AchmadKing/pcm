@@ -287,9 +287,9 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                         <th>Nama Proyek</th>
                         <th width="75">Status</th>
                         <th width="100">Wilayah</th>
-                        <th width="125" class="text-end">RAB (Kontrak)</th>
-                        <th width="125" class="text-end">RAP (Budget)</th>
-                        <th width="125" class="text-end">Realisasi (Aktual)</th>
+                        <th width="125" class="text-end">RAB (Inc. PPN)</th>
+                        <th width="125" class="text-end">RAP (Inc. PPN)</th>
+                        <th width="125" class="text-end">Realisasi (Inc. PPN)</th>
                         <th width="120" class="text-end">Sisa RAP</th>
                         <th width="120" class="text-end">Margin</th>
                         <th width="65" class="text-center">% RAP</th>
@@ -302,10 +302,14 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                     foreach ($targetProjects as $proj):
                         $stats = calculateProjectRealtimeStats($proj['id']);
                         $rab = floatval($stats['total_rab'] ?? 0);
-                        $rap = floatval($stats['total_rap'] ?? 0);
-                        $actual = ($startDate || $endDate) 
-                            ? getProjectPeriodActualSpending($proj['id'], $startDate, $endDate) 
-                            : floatval($stats['total_actual'] ?? 0);
+                        $rap = floatval($stats['total_rap_inc_ppn_rounded'] ?? 0);
+                        if ($startDate || $endDate) {
+                            $periodExcl = getProjectPeriodActualSpending($proj['id'], $startDate, $endDate);
+                            $pPpn = floatval($proj['ppn_percentage'] ?? 11);
+                            $actual = ceil(round($periodExcl * (1 + ($pPpn / 100)), 2) / 10) * 10;
+                        } else {
+                            $actual = floatval($stats['total_consolidated_actual_inc_ppn_rounded'] ?? 0);
+                        }
                         $sisaRap = $rap - $actual;
                         $margin = $rab - $actual;
                         $pct = $rap > 0 ? ($actual / $rap) * 100 : 0;
@@ -351,9 +355,12 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
             $stats = calculateProjectRealtimeStats($selectedProject['id']);
             $catStats = $stats['category_stats'] ?? [];
             $nonRabTransactions = getProjectNonRabTransactions($selectedProject['id']);
-            $totalNonRabActual = $stats['total_non_rab_actual'] ?? getProjectNonRabActualTotal($selectedProject['id']);
-            $consolidatedActual = $stats['total_consolidated_actual'] ?? (($stats['total_actual'] ?? 0) + $totalNonRabActual);
-            $netProjectMargin = $stats['net_project_margin'] ?? (($stats['total_rab'] ?? 0) - $consolidatedActual);
+            $totalNonRabActual = floatval($stats['total_non_rab_actual'] ?? 0);
+            $consolidatedActualExcl = floatval($stats['total_consolidated_actual'] ?? 0);
+            $consolidatedActualPpn = floatval($stats['total_consolidated_actual_ppn'] ?? 0);
+            $consolidatedActualInc = floatval($stats['total_consolidated_actual_inc_ppn_rounded'] ?? $consolidatedActualExcl);
+            $netProjectMargin = floatval($stats['net_project_margin_inc_ppn_rounded'] ?? (($stats['total_rab'] ?? 0) - $consolidatedActualInc));
+            $unallocDirect = floatval($stats['unallocated_overbudget']['total'] ?? 0);
             ?>
             <h4 style="margin-bottom: 6px; font-size: 10pt; text-transform: uppercase;">1. Biaya Langsung (Direct Cost / RAP)</h4>
             <table class="data-table">
@@ -390,6 +397,18 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                         <td class="text-end" style="<?= $cMargin < 0 ? 'color: red;' : 'color: green;' ?>"><?= number_format($cMargin, 2, ',', '.') ?></td>
                     </tr>
                     <?php endforeach; ?>
+                    <?php if ($unallocDirect > 0.004): ?>
+                    <tr>
+                        <td class="text-center"><?= $no++ ?></td>
+                        <td class="text-center"><code>-</code></td>
+                        <td>Realisasi Tanpa Pagu RAP</td>
+                        <td class="text-end">0,00</td>
+                        <td class="text-end">0,00</td>
+                        <td class="text-end"><?= number_format($unallocDirect, 2, ',', '.') ?></td>
+                        <td class="text-end" style="color: red;"><?= number_format(-$unallocDirect, 2, ',', '.') ?></td>
+                        <td class="text-end" style="color: red;"><?= number_format(-$unallocDirect, 2, ',', '.') ?></td>
+                    </tr>
+                    <?php endif; ?>
                 </tbody>
                 <tbody class="summary-section">
                     <tr class="total-row">
@@ -464,19 +483,27 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                     <td class="text-end"><strong><?= number_format($stats['total_rab'] ?? 0, 2, ',', '.') ?></strong></td>
                 </tr>
                 <tr>
-                    <td>Realisasi Direct Cost</td>
+                    <td>Realisasi Direct Cost (Excl. PPN)</td>
                     <td class="text-end"><?= number_format($stats['total_actual'] ?? 0, 2, ',', '.') ?></td>
                 </tr>
                 <tr>
-                    <td>Realisasi Biaya Lain-Lain (Non-RAB)</td>
+                    <td>Realisasi Biaya Lain-Lain / Non-RAB (Excl. PPN)</td>
                     <td class="text-end"><?= number_format($totalNonRabActual, 2, ',', '.') ?></td>
                 </tr>
                 <tr>
-                    <td><strong>Total Realisasi Proyek (Direct + Biaya Lain-Lain)</strong></td>
-                    <td class="text-end"><strong><?= number_format($consolidatedActual, 2, ',', '.') ?></strong></td>
+                    <td>Subtotal Realisasi Proyek (Excl. PPN)</td>
+                    <td class="text-end"><?= number_format($consolidatedActualExcl, 2, ',', '.') ?></td>
+                </tr>
+                <tr>
+                    <td>PPN Realisasi (<?= number_format($selectedProject['ppn_percentage'] ?? 11, 2, ',', '.') ?>%)</td>
+                    <td class="text-end"><?= number_format($consolidatedActualPpn, 2, ',', '.') ?></td>
+                </tr>
+                <tr>
+                    <td><strong>Total Realisasi Proyek (Inc. PPN Dibulatkan)</strong></td>
+                    <td class="text-end"><strong><?= number_format($consolidatedActualInc, 2, ',', '.') ?></strong></td>
                 </tr>
                 <tr class="total-row" style="background-color: #d1e7dd;">
-                    <td><strong>PROYEKSI MARGIN BERSIH PROYEK (Kontrak - Total Realisasi)</strong></td>
+                    <td><strong>PROYEKSI MARGIN BERSIH PROYEK (Kontrak Inc. PPN - Realisasi Inc. PPN)</strong></td>
                     <td class="text-end" style="<?= $netProjectMargin < 0 ? 'color: red;' : 'color: green;' ?>">
                         <strong><?= number_format($netProjectMargin, 2, ',', '.') ?></strong>
                     </td>
@@ -512,13 +539,15 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                 <?php 
                 $no = 1;
                 $totalNominal = 0;
+                $pdfTxTypeLabels = ['upah' => 'Upah', 'material' => 'Material', 'alat' => 'Alat', 'non_rab' => 'Lain-lain'];
                 foreach ($transactions as $t):
                     $nominal = floatval($t['total_price']);
                     $totalNominal += $nominal;
-                    $isNonRab = (($t['request_type'] ?? '') === 'non_rab');
+                    $isNonRab = isRequestItemNonRab($t, $t['request_type'] ?? 'rab');
                     $tglTransaksi = !empty($t['request_date']) ? date('d/m/Y', strtotime($t['request_date'])) : date('d/m/Y', strtotime($t['created_at']));
-                    $catCode = $isNonRab ? 'LAIN-LAIN' : ($t['subcategory_code'] ?? '-');
-                    $catName = $isNonRab ? 'Biaya Lain-Lain' : ($t['subcategory_name'] ?? '-');
+                    $iTypeLabel = $pdfTxTypeLabels[strtolower(trim((string)($t['item_type'] ?? '')))] ?? '-';
+                    $catCode = $isNonRab ? 'LAIN-LAIN' : ($t['subcategory_code'] ?? $iTypeLabel);
+                    $catName = $isNonRab ? 'Biaya Lain-Lain' : ($t['subcategory_name'] ?: '');
                     $qty = floatval($t['quantity'] ?? 0);
                     $weekVal = $isNonRab ? 'Non-RAB' : ($t['target_week'] ?? $t['week_number'] ?? '-');
                 ?>
@@ -528,7 +557,7 @@ $currentUserRole = getRoleDisplayName(getCurrentUserRole());
                     <td class="text-center"><strong><?= htmlspecialchars($t['request_number']) ?></strong></td>
                     <?php if ($isAllProjects): ?><td><?= htmlspecialchars($t['project_name']) ?></td><?php endif; ?>
                     <td class="text-center"><?= $weekVal ?></td>
-                    <td><code><?= htmlspecialchars($t['item_code'] ?? $catCode) ?></code></td>
+                    <td><code><?= htmlspecialchars($t['item_code'] ?: $catCode) ?></code></td>
                     <td>
                         <?= htmlspecialchars($t['item_name']) ?>
                         <?php if ($catName && !$isNonRab): ?>

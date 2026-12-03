@@ -56,6 +56,8 @@ if (!$canView) {
 
 // Handle Delete Request
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete_request') {
+    requireCsrfToken();
+
     if (!hasPermission('requests.delete')) {
         setFlash('error', 'Anda tidak memiliki hak akses untuk menghapus pengajuan!');
         header('Location: view_request.php?id=' . $requestId);
@@ -68,56 +70,69 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         exit;
     }
     
-    deleteRequest($requestId);
-    setFlash('success', 'Pengajuan ' . ($request['request_number'] ?: 'REQ-' . $request['id']) . ' berhasil dihapus.');
-    header('Location: index.php');
+    $delRes = deleteRequestTransaction(intval($requestId), (int)getCurrentUserId());
+    if (!empty($delRes['success'])) {
+        setFlash('success', $delRes['message'] ?? ('Pengajuan ' . ($request['request_number'] ?: 'REQ-' . $request['id']) . ' berhasil dihapus.'));
+        header('Location: index.php');
+        exit;
+    }
+    setFlash('error', $delRes['message'] ?? 'Gagal menghapus pengajuan.');
+    header('Location: view_request.php?id=' . $requestId);
     exit;
 }
 
 $isNonRab = ($request['request_type'] ?? 'rab') === 'non_rab';
 $isMixed = ($request['request_type'] ?? 'rab') === 'mixed';
+$reqTypeStr = (string)($request['request_type'] ?? 'rab');
 $nonRabCategories = getNonRabCategories();
 
-if ($isNonRab) {
-    // Non-RAB items
-    $items = dbGetAll("
-        SELECT reqi.*
-        FROM request_items reqi
-        WHERE reqi.request_id = ?
-        ORDER BY reqi.id ASC
-    ", [$requestId]);
+$items = dbGetAll("
+    SELECT reqi.*, rs.code, rs.name as subcategory_name
+    FROM request_items reqi
+    LEFT JOIN rab_subcategories rs ON reqi.subcategory_id = rs.id
+    WHERE reqi.request_id = ?
+    ORDER BY CASE WHEN reqi.subcategory_id IS NULL THEN 1 ELSE 0 END, rs.code, reqi.id ASC
+", [$requestId]);
 
-    $totalAmount = 0;
-    foreach ($items as $it) {
-        $totalAmount += getRequestItemTotal($it);
+$detailDirectItems = [];
+$globalDirectItems = [];
+$directItems = [];
+$nonRabItems = [];
+$totalAmount = 0;
+$subtotalDirect = 0;
+$subtotalNonRab = 0;
+
+foreach ($items as $it) {
+    $lineTotal = getRequestItemTotal($it);
+    $totalAmount += $lineTotal;
+    $scope = classifyRequestItem($it, $reqTypeStr);
+    if ($scope === 'detail_rap') {
+        $detailDirectItems[] = $it;
+        $directItems[] = $it;
+        $subtotalDirect += $lineTotal;
+    } elseif ($scope === 'global_rap') {
+        $globalDirectItems[] = $it;
+        $directItems[] = $it;
+        $subtotalDirect += $lineTotal;
+    } else {
+        $nonRabItems[] = $it;
+        $subtotalNonRab += $lineTotal;
     }
+}
 
-    $requestAttachments = dbGetAll("SELECT * FROM request_attachments WHERE request_id = ? ORDER BY uploaded_at", [$requestId]);
-    $actualData = null;
-    $actualAttachments = [];
-    $catTotals = ['upah' => 0, 'material' => 0, 'alat' => 0];
-    $pekerjaan = [];
-} else {
-    // Get request items - uses subcategory_id and item_name from request_items
-    $items = dbGetAll("
-        SELECT reqi.*, rs.code, rs.name as subcategory_name
-        FROM request_items reqi
-        LEFT JOIN rab_subcategories rs ON reqi.subcategory_id = rs.id
-        WHERE reqi.request_id = ?
-        ORDER BY rs.code, reqi.item_name
-    ", [$requestId]);
+$hasDetailDirect = !empty($detailDirectItems);
+$hasAnyDirect = !empty($directItems);
 
-    $totalAmount = 0;
-    foreach ($items as $it) {
-        $totalAmount += getRequestItemTotal($it);
-    }
+// Get request attachments
+$requestAttachments = dbGetAll("SELECT * FROM request_attachments WHERE request_id = ? ORDER BY uploaded_at", [$requestId]);
 
-    // Get request attachments
-    $requestAttachments = dbGetAll("SELECT * FROM request_attachments WHERE request_id = ? ORDER BY uploaded_at", [$requestId]);
+// Get actualization data if approved & has Direct Cost
+$actualData = null;
+$actualAttachments = [];
+$catTotals = ['upah' => 0.0, 'material' => 0.0, 'alat' => 0.0];
+$pekerjaan = [];
 
-    // Get actualization data if exists
-    $actualData = null;
-    $actualAttachments = [];
+if ($hasAnyDirect) {
     if ($request['status'] === 'approved') {
         $actualData = dbGetRow("SELECT ra.*, u.full_name as created_by_name FROM request_actuals ra LEFT JOIN users u ON ra.created_by = u.id WHERE ra.request_id = ?", [$requestId]);
         if ($actualData) {
@@ -125,38 +140,28 @@ if ($isNonRab) {
         }
     }
 
-    // Get totals by category for actualization comparison
-    $itemTotalsByCategory = dbGetAll("
-        SELECT 
-            COALESCE(pi.category, reqi.item_type, 'other') as item_category,
-            SUM(" . sqlRequestItemTotalExpr('reqi') . ") as total
-        FROM request_items reqi
-        LEFT JOIN project_items pi ON pi.item_code = reqi.item_code AND pi.project_id = ?
-        WHERE reqi.request_id = ?
-        GROUP BY item_category
-    ", [$request['project_id'], $requestId]);
+    // Authoritative Direct Cost totals per component (excludes Non-RAB 100%)
+    $directNeedInfo = computeRequestDirectNeedCents(getDB(), intval($request['project_id']), intval($requestId), $reqTypeStr);
+    $catTotals = [
+        'upah' => round(($directNeedInfo['need_cents']['upah'] ?? 0) / 100, 2),
+        'material' => round(($directNeedInfo['need_cents']['material'] ?? 0) / 100, 2),
+        'alat' => round(($directNeedInfo['need_cents']['alat'] ?? 0) / 100, 2),
+    ];
 
-    $catTotals = ['upah' => 0, 'material' => 0, 'alat' => 0];
-    foreach ($itemTotalsByCategory as $row) {
-        $c = $row['item_category'] ?? '';
-        if (isset($catTotals[$c])) $catTotals[$c] = floatval($row['total']);
-    }
-
-    // Get distinct pekerjaan (subcategories) for this request
-    // Extract all subcategory IDs from subcat_details JSON (not just subcategory_id column)
-    $reqItemsForPekerjaan = dbGetAll("SELECT subcat_details, subcategory_id FROM request_items WHERE request_id = ?", [$requestId]);
+    // Distinct subcategories (only present on detail_rap items)
     $allSubcatIds = [];
-    foreach ($reqItemsForPekerjaan as $ri) {
+    foreach ($detailDirectItems as $ri) {
         $sd = json_decode($ri['subcat_details'] ?? '', true);
         if (!empty($sd) && is_array($sd)) {
             foreach ($sd as $detail) {
-                $allSubcatIds[intval($detail['subcategory_id'])] = true;
+                if (!empty($detail['subcategory_id'])) {
+                    $allSubcatIds[intval($detail['subcategory_id'])] = true;
+                }
             }
         } elseif (!empty($ri['subcategory_id'])) {
             $allSubcatIds[intval($ri['subcategory_id'])] = true;
         }
     }
-    $pekerjaan = [];
     if (!empty($allSubcatIds)) {
         $ids = array_keys($allSubcatIds);
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -281,8 +286,8 @@ require_once __DIR__ . '/../../includes/header.php';
                 <table class="table table-sm mb-0">
                     <tr><th>No. Request</th><td><?= sanitize($request['request_number']) ?></td></tr>
                     <tr><th>Jenis Pengajuan</th><td>
-                        <span class="badge <?= $isNonRab ? 'text-white' : 'bg-primary' ?>" <?= $isNonRab ? 'style="background-color: #6f42c1;"' : '' ?>><?= $isNonRab ? 'Biaya Lain-Lain / Non-RAB' : ($isMixed ? 'RAB + Non-RAB' : 'Direct Cost (RAB/RAP)') ?></span>
-                        <?php if (!$isNonRab): ?>
+                        <span class="badge <?= !$hasAnyDirect ? 'text-white' : 'bg-primary' ?>" <?= !$hasAnyDirect ? 'style="background-color: #6f42c1;"' : '' ?>><?= !$hasAnyDirect ? 'Biaya Lain-Lain / Non-RAB' : ($isMixed ? 'RAB + Non-RAB' : 'Direct Cost (RAB/RAP)') ?></span>
+                        <?php if ($hasDetailDirect): ?>
                             <?php if (($request['work_type'] ?? 'borongan') === 'harian'): ?>
                             <span class="badge bg-warning text-dark ms-1"><i class="mdi mdi-calendar-clock"></i> Harian</span>
                             <?php else: ?>
@@ -436,37 +441,19 @@ require_once __DIR__ . '/../../includes/header.php';
     
     <!-- Items List -->
     <div class="col-lg-8">
-        <?php
-        $directItems = [];
-        $nonRabItems = [];
-        foreach ($items as $it) {
-            if (!empty($it['subcategory_id'])) {
-                $directItems[] = $it;
-            } else {
-                $nonRabItems[] = $it;
-            }
-        }
-        $subtotalDirect = 0;
-        foreach ($directItems as $it) {
-            $subtotalDirect += getRequestItemTotal($it);
-        }
-        $subtotalNonRab = 0;
-        foreach ($nonRabItems as $it) {
-            $subtotalNonRab += getRequestItemTotal($it);
-        }
-        ?>
-
         <?php if (!empty($directItems)): ?>
         <div class="card mb-3">
             <div class="card-body">
                 <div class="d-flex justify-content-between align-items-center mb-3">
                     <h5 class="header-title mb-0"><i class="mdi mdi-calculator text-primary"></i> Daftar Item Biaya Langsung (RAP)</h5>
+                    <?php if ($hasDetailDirect): ?>
                     <span class="badge <?= ($request['work_type'] ?? 'borongan') === 'harian' ? 'bg-warning text-dark' : 'bg-info' ?>">
                         Metode <?= ($request['work_type'] ?? 'borongan') === 'harian' ? 'Harian' : 'Borongan' ?>
                     </span>
+                    <?php endif; ?>
                 </div>
                 <div class="table-responsive">
-                    <?php if (($request['work_type'] ?? 'borongan') === 'harian'): ?>
+                    <?php if ($hasDetailDirect && ($request['work_type'] ?? 'borongan') === 'harian'): ?>
                     <table class="table table-bordered align-middle">
                         <thead class="table-light">
                             <tr>
@@ -530,7 +517,7 @@ require_once __DIR__ . '/../../includes/header.php';
                     <table class="table table-bordered align-middle">
                         <thead class="table-light">
                             <tr>
-                                <th width="100">Kode</th>
+                                <th width="105">Kode / Tipe</th>
                                 <th>Uraian</th>
                                 <th width="60">Satuan</th>
                                 <th width="100" class="text-end">Volume</th>
@@ -539,12 +526,28 @@ require_once __DIR__ . '/../../includes/header.php';
                             </tr>
                         </thead>
                         <tbody>
-                            <?php foreach ($directItems as $item): ?>
+                            <?php
+                            $viewTypeBadges = [
+                                'upah' => ['label' => 'Upah', 'cls' => 'bg-primary'],
+                                'material' => ['label' => 'Material', 'cls' => 'bg-success'],
+                                'alat' => ['label' => 'Alat', 'cls' => 'bg-warning text-dark'],
+                            ];
+                            foreach ($directItems as $item):
+                                $hasCodeVal = !empty($item['item_code']) || !empty($item['code']);
+                                $iTypeLow = strtolower(trim((string)($item['item_type'] ?? '')));
+                                $tb = $viewTypeBadges[$iTypeLow] ?? null;
+                            ?>
                             <tr>
                                 <td>
+                                    <?php if ($hasCodeVal): ?>
                                     <code><?= sanitize($item['item_code'] ?: ($item['code'] ?? '-')) ?></code>
                                     <?php if (!empty($item['code']) && !empty($item['item_code'])): ?>
                                      <br><span class="badge bg-soft-primary text-primary border border-primary-subtle" style="font-size:0.7rem;"><i class="mdi mdi-briefcase-outline"></i> <?= sanitize($item['code']) ?></span>
+                                    <?php endif; ?>
+                                    <?php elseif ($tb): ?>
+                                    <span class="badge <?= $tb['cls'] ?>"><?= $tb['label'] ?></span>
+                                    <?php else: ?>
+                                    <code>-</code>
                                     <?php endif; ?>
                                 </td>
                                 <td>
@@ -666,7 +669,7 @@ require_once __DIR__ . '/../../includes/header.php';
 <!-- Actualization Section -->
 <div class="row mt-3">
     <div class="col-12">
-        <?php if ($isNonRab): ?>
+        <?php if (!$hasAnyDirect): ?>
         <div class="card border-purple" style="border-color: #6f42c1;">
             <div class="card-header text-white py-2" style="background-color: #6f42c1;">
                 <h6 class="mb-0"><i class="mdi mdi-check-decagram"></i> Realisasi Biaya Lain-Lain</h6>
@@ -721,12 +724,13 @@ require_once __DIR__ . '/../../includes/header.php';
                         </tbody>
                         <tfoot>
                             <?php 
-                            $totalRemaining = $actualData['remaining_upah'] + $actualData['remaining_material'] + $actualData['remaining_alat'];
-                            $totalAktual = $totalAmount - $totalRemaining;
+                            $totalRemaining = floatval($actualData['remaining_upah']) + floatval($actualData['remaining_material']) + floatval($actualData['remaining_alat']);
+                            $directCatSum = $catTotals['upah'] + $catTotals['material'] + $catTotals['alat'];
+                            $totalAktual = max(0, $directCatSum - $totalRemaining);
                             ?>
                             <tr class="table-dark">
-                                <th>TOTAL</th>
-                                <th class="text-end"><?= formatRupiah($totalAmount) ?></th>
+                                <th>TOTAL DIRECT COST</th>
+                                <th class="text-end"><?= formatRupiah($directCatSum) ?></th>
                                 <th class="text-end text-danger"><?= formatRupiah($totalRemaining) ?></th>
                                 <th class="text-end text-success"><?= formatRupiah($totalAktual) ?></th>
                                 <th></th>
@@ -846,6 +850,12 @@ function confirmDeleteRequest(reqId, reqNumber) {
         actInput.name = 'action';
         actInput.value = 'delete_request';
         form.appendChild(actInput);
+
+        var csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden';
+        csrfInput.name = 'csrf_token';
+        csrfInput.value = '<?= htmlspecialchars(getCsrfToken(), ENT_QUOTES, 'UTF-8') ?>';
+        form.appendChild(csrfInput);
         
         document.body.appendChild(form);
         form.submit();

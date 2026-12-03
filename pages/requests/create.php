@@ -13,11 +13,14 @@ requirePermission('requests.create');
 
 $projectId = $_GET['project_id'] ?? null;
 $resubmitId = intval($_GET['resubmit_id'] ?? 0);
+$rawModeParam = strtolower(trim((string)($_GET['mode'] ?? 'detail')));
+$formMode = ($rawModeParam === 'quick') ? 'quick' : 'detail';
+$returnUrlParam = trim((string)($_GET['return_url'] ?? ''));
 $error = '';
 
 // Auto-detect project_id from resubmit_id if not explicitly provided
 if (!$projectId && $resubmitId > 0) {
-    $foundReq = dbGetRow("SELECT project_id FROM requests WHERE id = ?", [$resubmitId]);
+    $foundReq = dbGetRow("SELECT project_id, entry_mode FROM requests WHERE id = ?", [$resubmitId]);
     if ($foundReq) {
         $projectId = intval($foundReq['project_id']);
     }
@@ -207,13 +210,24 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_items_by_selected_rap' && iss
         ORDER BY rs.sort_order, rs.code, pir.name
     ", $params);
     
-    // Group items by subcategory_id
+    // Group items by subcategory_id (with Quick Request proportional Qty/Volume sync)
+    $ajaxProjId = intval($projectId ?: 0);
+    if ($ajaxProjId <= 0 && !empty($subcatInfo)) {
+        $catRowTmp = dbGetRow("SELECT project_id FROM rab_categories WHERE id = ?", [$subcatInfo[0]['category_id']]);
+        $ajaxProjId = intval($catRowTmp['project_id'] ?? 0);
+    }
+    $quickRatios = $ajaxProjId > 0
+        ? getProjectQuickConsumptionRatios($ajaxProjId, ['pending', 'pm_approved', 'approved'], $resubmitId ?: null)
+        : [];
+
     $itemsBySubcat = [];
     foreach ($rawItems as $item) {
         $subId = intval($item['subcategory_id']);
         $rapQty = floatval($item['rap_qty']);
         $usedQty = floatval($item['used_qty']);
-        $sisaQty = $rapQty - $usedQty;
+        $rEff = floatval($quickRatios[$subId][$itemType]['eff'] ?? 0.0);
+        $quickUsedQty = $rapQty * $rEff;
+        $sisaQty = max(0.0, $rapQty - $usedQty - $quickUsedQty);
         $ahspCoef = floatval($item['ahsp_coefficient']);
         $rapVolume = floatval($item['rap_volume']);
         $sisaVolume = $ahspCoef > 0 ? ($sisaQty / $ahspCoef) : 0;
@@ -233,7 +247,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_items_by_selected_rap' && iss
             'actual_price' => floatval($item['actual_price']),
             'ahsp_coefficient' => $ahspCoef,
             'rap_qty' => $rapQty,
-            'used_qty' => $usedQty,
+            'used_qty' => $usedQty + $quickUsedQty,
             'sisa_qty' => $sisaQty,
             'rap_volume' => $rapVolume,
             'sisa_volume' => $sisaVolume
@@ -257,7 +271,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_items_by_selected_rap' && iss
             }
         }
         
-        // Also deduct volume used by Harian requests for this subcategory
+        // Also deduct volume used by Harian requests for this subcategory (and Quick volume if no subcat items)
         $harianUsedRow = dbGetRow("
             SELECT COALESCE(SUM(h_vol), 0) as used_vol FROM (
                 SELECT MAX(reqi.work_volume) as h_vol
@@ -270,7 +284,10 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_items_by_selected_rap' && iss
             ) t
         ", [$subId]);
         $usedHarianVol = floatval($harianUsedRow['used_vol'] ?? 0);
-        $sharedSisaVolume = max(0, $minSisaVolume - $usedHarianVol);
+        $rEffSub = floatval($quickRatios[$subId][$itemType]['eff'] ?? 0.0);
+        // When subcatItems is empty, $minSisaVolume hasn't had quickUsedVol deducted yet
+        $extraQuickVol = empty($subcatItems) ? ($subcatVolume * $rEffSub) : 0.0;
+        $sharedSisaVolume = max(0, $minSisaVolume - $usedHarianVol - $extraQuickVol);
         $rapTotalCost = $rapUnitCost * $subcatVolume;
         
         // Attach aggregated values to items for easy client-side access
@@ -379,6 +396,26 @@ if ($projectId) {
                 WHERE reqi.request_id = ?
                 ORDER BY reqi.id
             ", [$resubmitId]);
+
+            // Auto-detect form mode from entry_mode (and fallback item classification) on resubmit
+            if (($resubmitReq['entry_mode'] ?? '') === 'quick') {
+                $formMode = 'quick';
+            } else {
+                $hasGlobalScope = false;
+                $hasDetailScope = false;
+                foreach ($rawResubmitItems as $rItCheck) {
+                    $scCheck = classifyRequestItem($rItCheck, $resubmitReq['request_type'] ?? 'rab');
+                    if ($scCheck === 'global_rap') $hasGlobalScope = true;
+                    if ($scCheck === 'detail_rap') $hasDetailScope = true;
+                }
+                if ($hasGlobalScope && !$hasDetailScope) {
+                    $formMode = 'quick';
+                } else {
+                    $formMode = 'detail';
+                }
+            }
+
+            $resubmitQuickRatios = getProjectQuickConsumptionRatios(intval($projectId), ['pending', 'pm_approved', 'approved'], $resubmitId);
             
             foreach ($rawResubmitItems as $item) {
                 $subcatDetails = json_decode($item['subcat_details'] ?? '', true);
@@ -437,7 +474,13 @@ if ($projectId) {
                                 WHERE rs.id IN ($subPlaceholders) AND pir.item_code = ?
                             ", array_merge([$item['item_code']], $subIds, $subIds, [$item['item_code']]));
                             if ($calc) {
-                                $sisaQty = floatval($calc['total_rap_qty']) - floatval($calc['total_used_qty']);
+                                $qUsedSum = 0.0;
+                                $iCompTmp = strtolower(trim((string)($item['item_type'] ?? 'material')));
+                                foreach ($subIds as $sIdTmp) {
+                                    $rEffTmp = floatval($resubmitQuickRatios[intval($sIdTmp)][$iCompTmp]['eff'] ?? 0.0);
+                                    $qUsedSum += floatval($calc['total_rap_qty']) * ($rEffTmp / max(1, count($subIds)));
+                                }
+                                $sisaQty = max(0.0, floatval($calc['total_rap_qty']) - floatval($calc['total_used_qty']) - $qUsedSum);
                             }
                         }
                     } elseif (!empty($item['subcategory_id'])) {
@@ -449,7 +492,8 @@ if ($projectId) {
                                  JOIN requests r ON reqi2.request_id = r.id 
                                  WHERE reqi2.item_code = ? 
                                    AND reqi2.subcategory_id = rs.id
-                                   AND r.status IN ('approved','pending')
+                                   AND r.status IN ('approved','pending','pm_approved')
+                                   AND r.id != ?
                                 ) as total_used_qty
                             FROM rab_subcategories rs
                             JOIN project_ahsp pa ON rs.ahsp_id = pa.id
@@ -458,9 +502,11 @@ if ($projectId) {
                             JOIN project_items_rap pir ON d.item_id = pir.id
                             LEFT JOIN rap_items ri ON ri.subcategory_id = rs.id
                             WHERE rs.id = ? AND pir.item_code = ?
-                        ", [$item['item_code'], $item['subcategory_id'], $item['item_code']]);
+                        ", [$item['item_code'], $resubmitId, $item['subcategory_id'], $item['item_code']]);
                         if ($calc) {
-                            $sisaQty = floatval($calc['total_rap_qty']) - floatval($calc['total_used_qty']);
+                            $iCompTmp = strtolower(trim((string)($item['item_type'] ?? 'material')));
+                            $rEffTmp = floatval($resubmitQuickRatios[intval($item['subcategory_id'])][$iCompTmp]['eff'] ?? 0.0);
+                            $sisaQty = max(0.0, floatval($calc['total_rap_qty']) - floatval($calc['total_used_qty']) - (floatval($calc['total_rap_qty']) * $rEffTmp));
                         }
                     }
                 }
@@ -515,7 +561,7 @@ if ($projectId) {
                         'fileSize' => intval($att['file_size']),
                         'isImage' => $isImg,
                         'isPdf' => $isPdf,
-                        'previewUrl' => $baseUrl . '/uploads/receipts/' . $att['filename'],
+                        'previewUrl' => getBaseUrl() . '/uploads/receipts/' . $att['filename'],
                         'isExisting' => true
                     ];
                 }
@@ -524,471 +570,65 @@ if ($projectId) {
     }
 }
 
-// Handle form submission (via AJAX)
+// Handle form submission (via AJAX) — unified transactional service for BOTH Quick & Detail modes
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'save_request') {
     header('Content-Type: application/json');
-    
-    $projectId = intval($_POST['project_id'] ?? 0);
-    $description = trim($_POST['description'] ?? '');
-    $targetWeek = intval($_POST['target_week'] ?? 0);
-    $workType = trim($_POST['work_type'] ?? 'borongan');
-    if (!in_array($workType, ['borongan', 'harian'])) {
-        $workType = 'borongan';
-    }
-    $directItems = json_decode($_POST['items'] ?? '[]', true);
-    $nonRabItems = json_decode($_POST['non_rab_items'] ?? '[]', true);
+    requireCsrfToken(true);
 
-    // Fallback if client passed single items array in old non_rab format
-    if (empty($directItems) && empty($nonRabItems) && isset($_POST['request_type']) && $_POST['request_type'] === 'non_rab') {
-        $nonRabItems = json_decode($_POST['items'] ?? '[]', true);
-    }
-    
-    if (empty($targetWeek)) {
-        echo json_encode(['success' => false, 'message' => 'Minggu target wajib dipilih!']);
+    $postProjectId = intval($_POST['project_id'] ?? 0);
+    if (!$postProjectId || !canAccessProject($postProjectId)) {
+        echo json_encode(['success' => false, 'message' => 'Anda tidak memiliki akses ke proyek ini!']);
         exit;
     }
-    
-    // Process Direct Cost items
-    $validDirectItems = [];
-    $directTotal = 0;
-    if (is_array($directItems)) {
-        foreach ($directItems as $item) {
-            $categoryId = intval($item['category_id'] ?? 0);
-            $subcategoryId = intval($item['subcategory_id'] ?? 0);
-            if ($subcategoryId && !$categoryId) {
-                $subcatInfoRow = dbGetRow("SELECT category_id FROM rab_subcategories WHERE id = ?", [$subcategoryId]);
-                if ($subcatInfoRow) {
-                    $categoryId = intval($subcatInfoRow['category_id']);
-                }
-            }
-            $itemCode = trim($item['item_code'] ?? '');
-            $itemType = trim($item['item_type'] ?? '');
-            $itemName = trim($item['item_name'] ?? '');
-            $itemWorkType = trim($item['work_type'] ?? $workType);
-            if (!in_array($itemWorkType, ['borongan', 'harian'])) {
-                $itemWorkType = $workType;
-            }
-            $unit = trim($item['unit'] ?? '');
-            $unitPrice = floatval($item['unit_price'] ?? 0);
-            $notes = trim($item['notes'] ?? '');
-            $subcatDetails = trim($item['subcat_details'] ?? '');
-            if ($subcatDetails) {
-                $sdArray = json_decode($subcatDetails, true);
-                if (is_array($sdArray) && !empty($sdArray)) {
-                    $cleanSd = [];
-                    foreach ($sdArray as $sd) {
-                        $sId = intval($sd['subcategory_id'] ?? 0);
-                        if ($sId > 0) {
-                            $cleanSd[] = [
-                                'subcategory_id' => $sId,
-                                'subcat_code' => trim($sd['subcat_code'] ?? ''),
-                                'subcat_name' => trim($sd['subcat_name'] ?? ''),
-                                'subcat_unit' => trim($sd['subcat_unit'] ?? '')
-                            ];
-                        }
-                    }
-                    $subcatDetails = !empty($cleanSd) ? json_encode($cleanSd) : '';
-                } else {
-                    $subcatDetails = '';
-                }
-            }
-            
-            if ($itemWorkType === 'harian') {
-                $workVolume = floatval($item['work_volume'] ?? 0);
-                $workUnit = trim($item['work_unit'] ?? '');
-                $workQuantity = floatval($item['work_quantity'] ?? 0);
-                $workQuantityUnit = trim($item['work_quantity_unit'] ?? 'orang');
-                $workDuration = floatval($item['work_duration'] ?? 0);
-                $workDurationUnit = trim($item['work_duration_unit'] ?? 'Hr');
-                $workBillingUnit = trim($item['work_billing_unit'] ?? 'OH');
-                
-                if ($itemType === 'material') {
-                    if ($workDuration <= 0) {
-                        $workDuration = 1;
-                    }
-                    if (empty($workDurationUnit) || $workDurationUnit === 'Hr' || $workDurationUnit === 'Kali') {
-                        $workDurationUnit = '-';
-                    }
-                    if (empty($workQuantityUnit)) {
-                        $workQuantityUnit = $unit ?: 'ls';
-                    }
-                    if (empty($workBillingUnit)) {
-                        $workBillingUnit = $unit ?: 'ls';
-                    }
-                }
-                
-                // Server-side calculation & integrity
-                $quantity = 0; // Harian quantity is derived dynamically via (work_quantity * work_duration)
-                $coefficient = round($workQuantity * $workDuration, 6);
-                $itemTotal = round(($workQuantity * $workDuration) * $unitPrice, 2);
-                
-                if ($workVolume > 0 && $workQuantity > 0 && $workDuration > 0 && $unitPrice > 0 && !empty($itemName)) {
-                    $directTotal += $itemTotal;
-                    $validDirectItems[] = [
-                        'category_id' => $categoryId ?: null,
-                        'subcategory_id' => $subcategoryId ?: null,
-                        'subcat_details' => $subcatDetails ?: null,
-                        'item_code' => $itemCode ?: null,
-                        'item_type' => $itemType ?: null,
-                        'work_type' => 'harian',
-                        'work_volume' => $workVolume,
-                        'work_unit' => $workUnit ?: null,
-                        'work_quantity' => $workQuantity,
-                        'work_quantity_unit' => $workQuantityUnit ?: null,
-                        'work_duration' => $workDuration,
-                        'work_duration_unit' => $workDurationUnit ?: 'Hr',
-                        'work_billing_unit' => $workBillingUnit ?: null,
-                        'item_name' => $itemName,
-                        'unit' => $workBillingUnit ?: $unit,
-                        'unit_price' => $unitPrice,
-                        'quantity' => $quantity,
-                        'coefficient' => $coefficient,
-                        'total_price' => $itemTotal,
-                        'notes' => $notes
-                    ];
-                }
-            } else {
-                // Borongan existing
-                $coefficient = floatval($item['coefficient'] ?? 0);
-                if ($coefficient > 0 && $unitPrice > 0 && !empty($itemName)) {
-                    $itemTotal = round($unitPrice * $coefficient, 2);
-                    $directTotal += $itemTotal;
-                    $validDirectItems[] = [
-                        'category_id' => $categoryId ?: null,
-                        'subcategory_id' => $subcategoryId ?: null,
-                        'subcat_details' => $subcatDetails ?: null,
-                        'item_code' => $itemCode ?: null,
-                        'item_type' => $itemType ?: null,
-                        'work_type' => 'borongan',
-                        'work_volume' => null,
-                        'work_unit' => null,
-                        'work_quantity' => null,
-                        'work_quantity_unit' => null,
-                        'work_duration' => null,
-                        'work_duration_unit' => 'Hr',
-                        'work_billing_unit' => null,
-                        'item_name' => $itemName,
-                        'unit' => $unit,
-                        'unit_price' => $unitPrice,
-                        'quantity' => $coefficient,
-                        'coefficient' => $coefficient,
-                        'total_price' => $itemTotal,
-                        'notes' => $notes
-                    ];
-                }
-            }
-        }
+
+    $postEntryMode = strtolower(trim((string)($_POST['entry_mode'] ?? 'detail')));
+    if (!in_array($postEntryMode, ['quick', 'detail'], true)) {
+        $postEntryMode = 'detail';
     }
 
-    // Process Non-RAB items
-    $validNonRabItems = [];
-    $nonRabTotal = 0;
-    if (is_array($nonRabItems)) {
-        foreach ($nonRabItems as $item) {
-            $itemName = trim($item['item_name'] ?? '');
-            $unit = trim($item['unit'] ?? 'ls');
-            $quantity = floatval($item['quantity'] ?? 1);
-            $unitPrice = floatval($item['unit_price'] ?? 0);
-            $notes = trim($item['notes'] ?? '');
-
-            if ($quantity > 0 && $unitPrice > 0 && !empty($itemName)) {
-                $itemTotal = round($quantity * $unitPrice, 2);
-                $nonRabTotal += $itemTotal;
-                $validNonRabItems[] = [
-                    'item_name' => $itemName,
-                    'unit' => $unit,
-                    'quantity' => $quantity,
-                    'coefficient' => $quantity,
-                    'unit_price' => $unitPrice,
-                    'total_price' => $itemTotal,
-                    'notes' => $notes
-                ];
-            }
-        }
+    $itemsPayload = $_POST['items'] ?? '[]';
+    $nonRabPayload = $_POST['non_rab_items'] ?? '[]';
+    // Backward-compatibility for old single-array non_rab submit format
+    if ($postEntryMode === 'detail' && ($nonRabPayload === '[]' || $nonRabPayload === '') && ($_POST['request_type'] ?? '') === 'non_rab') {
+        $nonRabPayload = $itemsPayload;
+        $itemsPayload = '[]';
     }
 
-    if (empty($validDirectItems) && empty($validNonRabItems)) {
-        echo json_encode(['success' => false, 'message' => 'Minimal tambahkan satu item (RAB atau Non-RAB)!']);
-        exit;
-    }
-    
-    try {
-        $pdo = getDB();
-        $pdo->beginTransaction();
-        
-        // Double-check lock status before saving
-        $projCheck = dbGetRow("SELECT request_locked FROM projects WHERE id = ?", [$projectId]);
-        if (!empty($projCheck['request_locked'])) {
-            $pdo->rollBack();
-            echo json_encode(['success' => false, 'message' => 'Pengajuan dana untuk proyek ini sedang dikunci!']);
-            exit;
-        }
+    $servicePayload = [
+        'project_id' => $postProjectId,
+        'entry_mode' => $postEntryMode,
+        'description' => trim((string)($_POST['description'] ?? '')),
+        'target_week' => intval($_POST['target_week'] ?? 0),
+        'work_type' => trim((string)($_POST['work_type'] ?? 'borongan')),
+        'request_date' => !empty($_POST['request_date']) ? trim((string)$_POST['request_date']) : date('Y-m-d'),
+        'idempotency_key' => trim((string)($_POST['idempotency_key'] ?? '')),
+        'resubmit_id' => intval($_POST['resubmit_id'] ?? 0),
+        'items' => $itemsPayload,
+        'non_rab_items' => $nonRabPayload,
+        'existing_attachments' => $_POST['existing_attachments'] ?? '[]',
+        'attachment_custom_names' => $_POST['attachment_names'] ?? [],
+    ];
 
-        // Shared physical volume capacity validation with concurrency locking
-        $subcatHarianVols = [];
-        foreach ($validDirectItems as $vi) {
-            if ($vi['work_type'] === 'harian' && !empty($vi['subcategory_id']) && !empty($vi['work_volume'])) {
-                $sId = intval($vi['subcategory_id']);
-                // Anti double-counting: use max work_volume for items in the same subcategory
-                $subcatHarianVols[$sId] = max($subcatHarianVols[$sId] ?? 0, floatval($vi['work_volume']));
-            }
-        }
-        
-        if (!empty($subcatHarianVols)) {
-            $lockPlaceholders = implode(',', array_fill(0, count($subcatHarianVols), '?'));
-            $lockedSubcats = dbGetAll("
-                SELECT rs.id, rs.code, rs.name, COALESCE(ri.volume, rs.volume, 0) as subcat_volume 
-                FROM rab_subcategories rs 
-                LEFT JOIN rap_items ri ON ri.subcategory_id = rs.id
-                WHERE rs.id IN ($lockPlaceholders) 
-                FOR UPDATE
-            ", array_keys($subcatHarianVols));
-            
-            foreach ($lockedSubcats as $lsc) {
-                $subId = intval($lsc['id']);
-                $subcatVol = floatval($lsc['subcat_volume'] ?? 0);
-                $reqVol = $subcatHarianVols[$subId] ?? 0;
-                
-                // Get Borongan used volume
-                $boronganUsedItems = dbGetAll("
-                    SELECT d.coefficient as ahsp_coef,
-                           COALESCE((
-                               SELECT SUM(" . sqlRequestItemQtyExpr('reqi2') . ") 
-                               FROM request_items reqi2 
-                               JOIN requests r ON reqi2.request_id = r.id 
-                               WHERE reqi2.item_code = pir.item_code 
-                                 AND reqi2.subcategory_id = ? 
-                                 AND (reqi2.work_type = 'borongan' OR reqi2.work_type IS NULL)
-                                 AND r.status IN ('pending', 'pm_approved', 'approved')
-                           ), 0) as used_coef
-                    FROM rab_subcategories rs
-                    JOIN project_ahsp pa ON rs.ahsp_id = pa.id
-                    JOIN project_ahsp_rap par ON par.ahsp_code = pa.ahsp_code AND par.project_id = pa.project_id
-                    JOIN project_ahsp_details_rap d ON d.ahsp_id = par.id
-                    JOIN project_items_rap pir ON d.item_id = pir.id
-                    WHERE rs.id = ? AND pir.category = 'upah'
-                ", [$subId, $subId]);
-                
-                $maxBoronganVol = 0.0;
-                foreach ($boronganUsedItems as $bItem) {
-                    $c = floatval($bItem['ahsp_coef']);
-                    if ($c > 0) {
-                        $v = floatval($bItem['used_coef']) / $c;
-                        if ($v > $maxBoronganVol) $maxBoronganVol = $v;
-                    }
-                }
-                
-                // Get Harian used volume
-                $harianUsedRow = dbGetRow("
-                    SELECT COALESCE(SUM(h_vol), 0) as used_vol FROM (
-                        SELECT MAX(reqi.work_volume) as h_vol
-                        FROM request_items reqi
-                        JOIN requests r ON reqi.request_id = r.id
-                        WHERE reqi.subcategory_id = ? 
-                          AND reqi.work_type = 'harian'
-                          AND reqi.work_volume IS NOT NULL
-                          AND r.status IN ('pending', 'pm_approved', 'approved')
-                        GROUP BY r.id
-                    ) t
-                ", [$subId]);
-                $usedHarianVol = floatval($harianUsedRow['used_vol'] ?? 0);
-                
-                $availableVol = max(0, $subcatVol - $maxBoronganVol - $usedHarianVol);
-                if ($reqVol > ($availableVol + 0.0001)) {
-                    $pdo->rollBack();
-                    echo json_encode([
-                        'success' => false, 
-                        'message' => 'Volume pengajuan harian untuk pekerjaan "' . ($lsc['code'] . '. ' . $lsc['name']) . '" (' . number_format($reqVol, 2, ',', '.') . ') melebihi sisa kapasitas yang tersedia (' . number_format($availableVol, 2, ',', '.') . ')!'
-                    ]);
-                    exit;
-                }
-            }
-        }
-        
-        // Generate request number
-        $requestNumber = generateRequestNumber($projectId);
+    $uploadedFiles = $_FILES['attachments'] ?? ($_FILES['receipt_files'] ?? null);
+    $res = createRequestTransaction($servicePayload, $uploadedFiles, intval(getCurrentUserId()));
 
-        // Determine request_type
-        if (!empty($validDirectItems) && !empty($validNonRabItems)) {
-            $requestType = 'mixed';
-        } elseif (!empty($validNonRabItems)) {
-            $requestType = 'non_rab';
-        } else {
-            $requestType = 'rab';
-        }
-
-        $requestDate = !empty($_POST['request_date']) ? trim($_POST['request_date']) : date('Y-m-d');
-        $totalAmount = $directTotal + $nonRabTotal;
-
-        // Insert request header with work_type
-        $requestId = dbInsert("
-            INSERT INTO requests (project_id, request_type, work_type, non_rab_category, request_number, request_date, week_number, target_week, description, status, created_by)
-            VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)
-        ", [$projectId, $requestType, $workType, $requestNumber, $requestDate, $targetWeek, $targetWeek, $description, getCurrentUserId()]);
-
-        // Insert Direct Cost items
-        foreach ($validDirectItems as $vi) {
-            dbInsert("
-                INSERT INTO request_items 
-                (request_id, category_id, subcategory_id, subcat_details, item_code, item_type, work_type, work_volume, work_unit, work_quantity, work_quantity_unit, work_duration, work_duration_unit, work_billing_unit, item_name, unit, unit_price, quantity, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ", [
-                $requestId, 
-                $vi['category_id'], 
-                $vi['subcategory_id'],
-                $vi['subcat_details'],
-                $vi['item_code'], 
-                $vi['item_type'],
-                $vi['work_type'],
-                $vi['work_volume'],
-                $vi['work_unit'],
-                $vi['work_quantity'],
-                $vi['work_quantity_unit'],
-                $vi['work_duration'],
-                $vi['work_duration_unit'],
-                $vi['work_billing_unit'],
-                $vi['item_name'], 
-                $vi['unit'], 
-                $vi['unit_price'],
-                $vi['quantity'], 
-                $vi['notes']
-            ]);
-        }
-
-        // Insert Non-RAB items (subcategory_id = NULL, item_type = 'non_rab', work_type = 'borongan')
-        foreach ($validNonRabItems as $vi) {
-            dbInsert("
-                INSERT INTO request_items 
-                (request_id, category_id, subcategory_id, subcat_details, item_code, item_type, work_type, work_volume, work_unit, work_quantity, work_quantity_unit, work_duration, work_duration_unit, work_billing_unit, item_name, unit, unit_price, quantity, notes)
-                VALUES (?, NULL, NULL, NULL, NULL, 'non_rab', 'borongan', NULL, NULL, NULL, NULL, NULL, 'Hr', NULL, ?, ?, ?, ?, ?)
-            ", [
-                $requestId,
-                $vi['item_name'],
-                $vi['unit'],
-                $vi['unit_price'],
-                $vi['quantity'],
-                $vi['notes']
-            ]);
-        }
-        
-        // Ensure upload directory exists
-        $uploadDir = __DIR__ . '/../../uploads/receipts/';
-        if (!is_dir($uploadDir)) {
-            mkdir($uploadDir, 0755, true);
-        }
-
-        // Handle existing/cloned attachments (from resubmitted request)
-        $existingAttachments = json_decode($_POST['existing_attachments'] ?? '[]', true);
-        if (!empty($existingAttachments) && is_array($existingAttachments)) {
-            foreach ($existingAttachments as $idx => $exAtt) {
-                $attId = intval($exAtt['attachment_id'] ?? 0);
-                if ($attId <= 0) continue;
-                
-                $sourceAtt = dbGetRow("SELECT * FROM request_attachments WHERE id = ?", [$attId]);
-                if (!$sourceAtt) continue;
-                
-                $sourcePath = $uploadDir . $sourceAtt['filename'];
-                if (!file_exists($sourcePath)) continue;
-                
-                $origExt = strtolower(pathinfo($sourceAtt['original_name'] ?: $sourceAtt['filename'], PATHINFO_EXTENSION));
-                $newFilename = 'req_' . $requestId . '_' . time() . '_ex' . $idx . '_' . bin2hex(random_bytes(4)) . '.' . $origExt;
-                $newPath = $uploadDir . $newFilename;
-                
-                if (copy($sourcePath, $newPath)) {
-                    // Custom name if edited by user
-                    $customName = trim($exAtt['custom_name'] ?? '');
-                    if (!empty($customName)) {
-                        $customName = preg_replace('/[\\\\\/:\*\?"<>\|]/', '_', $customName);
-                        $customExt = strtolower(pathinfo($customName, PATHINFO_EXTENSION));
-                        if ($customExt !== $origExt && !empty($origExt)) {
-                            $finalName = $customName . '.' . $origExt;
-                        } else {
-                            $finalName = $customName;
-                        }
-                    } else {
-                        $finalName = $sourceAtt['original_name'];
-                    }
-                    
-                    dbInsert("
-                        INSERT INTO request_attachments (request_id, filename, original_name, file_type, file_size)
-                        VALUES (?, ?, ?, ?, ?)
-                    ", [$requestId, $newFilename, $finalName, $sourceAtt['file_type'], $sourceAtt['file_size']]);
-                }
-            }
-        }
-        
-        // Handle new file uploads
-        if (!empty($_FILES['attachments']['name'][0])) {
-            
-            $allowedTypes = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp', 'application/pdf'];
-            $allowedExts = ['jpeg', 'jpg', 'png', 'webp', 'pdf'];
-            $maxSize = 5 * 1024 * 1024; // 5MB
-            
-            foreach ($_FILES['attachments']['tmp_name'] as $key => $tmpName) {
-                if ($_FILES['attachments']['error'][$key] !== UPLOAD_ERR_OK) continue;
-                
-                $fileType = $_FILES['attachments']['type'][$key];
-                $fileSize = $_FILES['attachments']['size'][$key];
-                $rawOriginalName = $_FILES['attachments']['name'][$key];
-                $origExt = strtolower(pathinfo($rawOriginalName, PATHINFO_EXTENSION));
-                
-                // Validate extension and type
-                if (!in_array($origExt, $allowedExts)) continue;
-                if (!in_array($fileType, $allowedTypes)) {
-                    if (function_exists('mime_content_type')) {
-                        $detectedMime = mime_content_type($tmpName);
-                        if (!in_array($detectedMime, $allowedTypes)) continue;
-                        $fileType = $detectedMime;
-                    }
-                }
-                if ($fileSize > $maxSize) continue;
-                
-                // Custom edited name handling
-                $customName = isset($_POST['attachment_names'][$key]) ? trim($_POST['attachment_names'][$key]) : '';
-                if (!empty($customName)) {
-                    $customName = preg_replace('/[\\\\\/:\*\?"<>\|]/', '_', $customName);
-                    $customExt = strtolower(pathinfo($customName, PATHINFO_EXTENSION));
-                    if ($customExt !== $origExt && !empty($origExt)) {
-                        $finalOriginalName = $customName . '.' . $origExt;
-                    } else {
-                        $finalOriginalName = $customName;
-                    }
-                } else {
-                    $finalOriginalName = $rawOriginalName;
-                }
-                
-                // Generate unique filename
-                $filename = 'req_' . $requestId . '_' . time() . '_' . $key . '_' . bin2hex(random_bytes(4)) . '.' . $origExt;
-                $filepath = $uploadDir . $filename;
-                
-                if (move_uploaded_file($tmpName, $filepath)) {
-                    dbInsert("
-                        INSERT INTO request_attachments (request_id, filename, original_name, file_type, file_size)
-                        VALUES (?, ?, ?, ?, ?)
-                    ", [$requestId, $filename, $finalOriginalName, $fileType, $fileSize]);
-                }
-            }
-        }
-        
-        $pdo->commit();
-        
-        setFlash('success', 'Pengajuan ' . $requestNumber . ' berhasil dikirim!');
-        
+    if (!empty($res['success'])) {
+        setFlash('success', $res['message']);
         echo json_encode([
-            'success' => true, 
-            'message' => 'Pengajuan ' . $requestNumber . ' berhasil dikirim!',
-            'request_id' => $requestId,
-            'redirect' => '../projects/view.php?id=' . $projectId . '&tab=requests'
+            'success' => true,
+            'duplicate' => !empty($res['duplicate']),
+            'message' => $res['message'],
+            'request_id' => $res['request_id'],
+            'request_number' => $res['request_number'] ?? '',
+            'redirect' => '../projects/view.php?id=' . $postProjectId . '&tab=requests',
         ]);
-        exit;
-        
-    } catch (Exception $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-        }
-        echo json_encode(['success' => false, 'message' => 'Error: ' . $e->getMessage()]);
-        exit;
+    } else {
+        echo json_encode([
+            'success' => false,
+            'message' => $res['message'] ?? 'Gagal menyimpan pengajuan.',
+        ]);
     }
+    exit;
 }
 
 // NOW include header (after all possible redirects and AJAX handlers)
@@ -1025,6 +665,10 @@ require_once __DIR__ . '/../../includes/header.php';
             <div class="card-body">
                 <h5 class="header-title mb-4">Pilih Proyek</h5>
                 <form method="GET">
+                    <input type="hidden" name="mode" value="<?= sanitize($formMode) ?>">
+                    <?php if ($returnUrlParam !== ''): ?>
+                    <input type="hidden" name="return_url" value="<?= sanitize($returnUrlParam) ?>">
+                    <?php endif; ?>
                     <div class="mb-3">
                         <label class="form-label required">Proyek</label>
                         <select class="form-select select2" name="project_id" required>
@@ -1042,6 +686,8 @@ require_once __DIR__ . '/../../includes/header.php';
         </div>
     </div>
 </div>
+<?php elseif ($formMode === 'quick'): ?>
+<?php require_once __DIR__ . '/partials/form_quick_request.php'; ?>
 <?php else: ?>
 
 <style>
@@ -1050,10 +696,23 @@ require_once __DIR__ . '/../../includes/header.php';
 .remove-item-btn { color: #dc3545; cursor: pointer; }
 .remove-item-btn:hover { color: #a71d2a; }
 .grand-total-box { 
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-    color: white; 
+    background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%); 
+    color: #fff; 
     border-radius: 10px;
-    padding: 15px 20px;
+    padding: 14px 20px;
+}
+.upload-dropzone {
+    border: 2px dashed #cbd5e1;
+    border-radius: 10px;
+    background: #f8fafc;
+    padding: 22px 16px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+.upload-dropzone:hover, .upload-dropzone.dragover {
+    border-color: #0d6efd;
+    background: #eff6ff;
 }
 .readonly-field { background-color: #e9ecef !important; }
 .select2-container { width: 100% !important; }
@@ -1458,29 +1117,27 @@ require_once __DIR__ . '/../../includes/header.php';
             </div>
             
             <!-- Attachment Upload Card -->
-            <div class="card mb-3 shadow-sm border-info">
-                <div class="card-header bg-info text-white py-2 d-flex justify-content-between align-items-center">
-                    <h6 class="mb-0 text-white"><i class="mdi mdi-paperclip"></i> Lampiran Nota / Bukti Transaksi</h6>
-                    <span id="stagedFilesCountBadge" class="badge bg-light text-dark">0 file dipilih</span>
+            <div class="card mb-3">
+                <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                    <h6 class="mb-0"><i class="mdi mdi-paperclip text-info me-1"></i> Lampiran Nota / Bukti Transaksi</h6>
+                    <div class="d-flex align-items-center gap-2">
+                        <span id="stagedFilesCountBadge" class="badge bg-light text-dark border d-none">0 file dipilih</span>
+                        <small class="text-muted">JPG, PNG, WEBP, PDF &bull; Maks 5 MB/file (maks 20 file)</small>
+                    </div>
                 </div>
                 <div class="card-body">
                     <!-- Drag & Drop Zone -->
-                    <div class="upload-dropzone p-4 mb-3 text-center border border-2 border-dashed rounded bg-light" id="uploadDropzone" style="cursor: pointer; transition: all 0.2s ease;">
+                    <div class="upload-dropzone" id="uploadDropzone">
                         <input type="file" id="attachmentInput" accept=".jpg,.jpeg,.png,.webp,.pdf" multiple style="display: none;">
                         <div class="dropzone-content">
-                            <i class="mdi mdi-cloud-upload-outline text-info" style="font-size: 3rem; display: block; line-height: 1;"></i>
-                            <h6 class="mt-2 mb-1">Tarik & Lepaskan File Nota di Sini atau <span class="text-primary text-decoration-underline">Pilih dari Komputer</span></h6>
-                            <p class="text-muted small mb-2">Bisa memilih banyak file sekaligus atau upload berkali-kali tanpa menimpa file sebelumnya.</p>
-                            <div>
-                                <span class="badge bg-soft-primary text-primary me-1"><i class="mdi mdi-image"></i> JPG, PNG, WEBP</span>
-                                <span class="badge bg-soft-danger text-danger me-1"><i class="mdi mdi-file-pdf-box"></i> PDF</span>
-                                <span class="badge bg-soft-secondary text-secondary"><i class="mdi mdi-weight"></i> Maks. 5MB per file</span>
-                            </div>
+                            <i class="mdi mdi-cloud-upload-outline text-primary" style="font-size: 2rem;"></i>
+                            <div class="fw-semibold mt-1">Klik atau tarik file nota ke sini</div>
+                            <small class="text-muted">Mendukung banyak file sekaligus; Anda dapat mengubah nama atau mempratinjau sebelum kirim.</small>
                         </div>
                     </div>
 
                     <!-- Staged Files List Section -->
-                    <div id="stagedFilesContainer" class="d-none">
+                    <div id="stagedFilesContainer" class="d-none mt-3">
                         <div class="d-flex justify-content-between align-items-center mb-2">
                             <h6 class="mb-0 text-dark font-weight-bold">
                                 <i class="mdi mdi-file-document-multiple-outline text-info"></i> Daftar File yang Akan Diupload:
@@ -1514,52 +1171,46 @@ require_once __DIR__ . '/../../includes/header.php';
                         </div>
                     </div>
 
-                    <!-- Empty State for Attachment -->
-                    <div id="stagedFilesEmptyState" class="text-center py-2 text-muted small">
-                        <i class="mdi mdi-information-outline"></i> Belum ada file nota yang dipilih. (Opsional / dapat dilampirkan)
-                    </div>
+                    <!-- Empty State placeholder (hidden to match clean dropzone UI) -->
+                    <div id="stagedFilesEmptyState" class="d-none"></div>
                 </div>
             </div>
             <!-- Submit Footer -->
-            <div class="card">
-                <div class="card-body py-3">
-                    <div class="row align-items-center">
-                        <div class="col-md-6">
-                            <?php
-                            $returnUrl = $_GET['return_url'] ?? '';
-                            if (empty($returnUrl) && !empty($_SERVER['HTTP_REFERER'])) {
-                                $refUrl = $_SERVER['HTTP_REFERER'];
-                                $refHost = parse_url($refUrl, PHP_URL_HOST);
-                                $currHost = $_SERVER['HTTP_HOST'] ?? '';
-                                if (explode(':', (string)$refHost)[0] === explode(':', (string)$currHost)[0]) {
-                                    $refPath = parse_url($refUrl, PHP_URL_PATH);
-                                    $currPath = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
-                                    if ($refPath !== $currPath) {
-                                        $returnUrl = $refUrl;
-                                    }
-                                }
-                            }
-                            if (empty($returnUrl)) {
-                                if (!empty($projectId)) {
-                                    $returnUrl = $baseUrl . '/pages/projects/view.php?id=' . $projectId . '&tab=requests';
-                                } else {
-                                    $returnUrl = $baseUrl . '/pages/requests/index.php';
-                                }
-                            }
-                            ?>
-                            <a href="<?= htmlspecialchars($returnUrl) ?>" class="btn btn-secondary btn-back" data-fallback="<?= htmlspecialchars($returnUrl) ?>">
-                                <i class="mdi mdi-arrow-left"></i> Kembali
-                            </a>
-                        </div>
-                        <div class="col-md-6 text-end">
-                            <div class="grand-total-box d-inline-block me-3">
-                                <small>Total Pengajuan</small>
-                                <h4 class="mb-0" id="grandTotalBig">Rp 0</h4>
-                            </div>
-                            <button type="submit" class="btn btn-primary btn-lg" id="submitBtn">
-                                <i class="mdi mdi-send"></i> Kirim Pengajuan
-                            </button>
-                        </div>
+            <?php
+            $returnUrl = $_GET['return_url'] ?? '';
+            if (empty($returnUrl) && !empty($_SERVER['HTTP_REFERER'])) {
+                $refUrl = $_SERVER['HTTP_REFERER'];
+                $refHost = parse_url($refUrl, PHP_URL_HOST);
+                $currHost = $_SERVER['HTTP_HOST'] ?? '';
+                if (explode(':', (string)$refHost)[0] === explode(':', (string)$currHost)[0]) {
+                    $refPath = parse_url($refUrl, PHP_URL_PATH);
+                    $currPath = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+                    if ($refPath !== $currPath) {
+                        $returnUrl = $refUrl;
+                    }
+                }
+            }
+            if (empty($returnUrl)) {
+                if (!empty($projectId)) {
+                    $returnUrl = $baseUrl . '/pages/projects/view.php?id=' . $projectId . '&tab=requests';
+                } else {
+                    $returnUrl = $baseUrl . '/pages/requests/index.php';
+                }
+            }
+            ?>
+            <div class="card border-0 shadow-sm mb-4">
+                <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div class="grand-total-box flex-grow-1" style="max-width: 380px;">
+                        <div class="small opacity-75">Total Pengajuan Dana</div>
+                        <div class="fs-4 fw-bold" id="grandTotalBig">Rp 0,00</div>
+                    </div>
+                    <div class="d-flex gap-2">
+                        <a href="<?= htmlspecialchars($returnUrl) ?>" class="btn btn-outline-secondary btn-back" data-fallback="<?= htmlspecialchars($returnUrl) ?>">
+                            <i class="mdi mdi-arrow-left"></i> Batal
+                        </a>
+                        <button type="submit" class="btn btn-primary px-4" id="submitBtn">
+                            <i class="mdi mdi-send"></i> Kirim Pengajuan
+                        </button>
                     </div>
                 </div>
             </div>
@@ -3729,7 +3380,7 @@ $(document).ready(function() {
         $('#rabSubtotalSummary').text(formatRupiahJs(rabTotal));
         $('#nonRabSubtotalSummary').text(formatRupiahJs(nonRabTotal));
         $('#combinedGrandTotalDisplay').text(formatRupiahJs(combinedTotal));
-        $('#grandTotalBig').text(formatRupiahJs(combinedTotal));
+        $('#grandTotalBig').text('Rp ' + (parseFloat(combinedTotal) || 0).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
     };
 
     // Submit request via AJAX
@@ -3738,7 +3389,11 @@ $(document).ready(function() {
         
         const formData = new FormData();
         formData.append('action', 'save_request');
+        formData.append('entry_mode', 'detail');
         formData.append('project_id', projectId);
+        formData.append('csrf_token', <?= json_encode(getCsrfToken()) ?>);
+        formData.append('idempotency_key', window._detailIdempotencyKey || (window._detailIdempotencyKey = 'dt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 12)));
+        formData.append('resubmit_id', <?= intval($resubmitId) ?>);
         formData.append('target_week', $('#targetWeek').val());
         formData.append('description', $('#description').val());
         formData.append('items', JSON.stringify(directItems));
@@ -3980,8 +3635,8 @@ $(document).ready(function() {
 
         if (stagedFiles.length === 0) {
             container.addClass('d-none');
-            emptyState.removeClass('d-none');
-            countBadge.text('0 file dipilih');
+            emptyState.addClass('d-none');
+            countBadge.addClass('d-none').text('0 file dipilih');
             listBody.empty();
             return;
         }
@@ -3990,7 +3645,7 @@ $(document).ready(function() {
         emptyState.addClass('d-none');
 
         const totalSize = stagedFiles.reduce((acc, cur) => acc + cur.size, 0);
-        countBadge.text(`${stagedFiles.length} file (${formatBytes(totalSize)})`);
+        countBadge.removeClass('d-none').text(`${stagedFiles.length} file (${formatBytes(totalSize)})`);
 
         let html = '';
         stagedFiles.forEach(function(item, index) {
@@ -4182,7 +3837,7 @@ $(document).ready(function() {
             dropzone.addEventListener(eventName, function(e) {
                 e.preventDefault();
                 e.stopPropagation();
-                $(this).addClass('border-primary bg-soft-primary').removeClass('bg-light');
+                $(this).addClass('dragover');
             }, false);
         });
 
@@ -4190,7 +3845,7 @@ $(document).ready(function() {
             dropzone.addEventListener(eventName, function(e) {
                 e.preventDefault();
                 e.stopPropagation();
-                $(this).removeClass('border-primary bg-soft-primary').addClass('bg-light');
+                $(this).removeClass('dragover');
             }, false);
         });
 

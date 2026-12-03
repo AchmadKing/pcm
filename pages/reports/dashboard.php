@@ -98,8 +98,8 @@ $overallStats = getOverallProjectsRealtimeStats();
             <div class="card-body">
                 <div class="d-flex align-items-center">
                     <div class="flex-grow-1">
-                        <p class="text-muted fw-medium mb-1">Total RAP (Budget)</p>
-                        <h4 class="text-info mb-1"><?= formatRupiah($overallStats['total_rap'] ?? 0) ?></h4>
+                        <p class="text-muted fw-medium mb-1">Total RAP (Inc. PPN)</p>
+                        <h4 class="text-info mb-1"><?= formatRupiah($overallStats['total_rap_inc_ppn_rounded'] ?? 0) ?></h4>
                         <small class="text-muted">Target pagu pengeluaran</small>
                     </div>
                     <div class="avatar-sm align-self-center ms-2 flex-shrink-0">
@@ -114,14 +114,14 @@ $overallStats = getOverallProjectsRealtimeStats();
     <div class="col-xl-3 col-md-6 mb-3">
         <div class="card mini-stats-wid shadow-sm border-0 h-100 mb-0">
             <div class="card-body">
-                <?php $totalActual = $overallStats['total_consolidated_actual'] ?? ($overallStats['total_actual'] ?? 0); $totalRap = $overallStats['total_rap'] ?? 0; ?>
+                <?php $totalActual = $overallStats['total_consolidated_actual_inc_ppn_rounded'] ?? 0; $totalRap = $overallStats['total_rap_inc_ppn_rounded'] ?? 0; ?>
                 <div class="d-flex align-items-center">
                     <div class="flex-grow-1">
-                        <p class="text-muted fw-medium mb-1">Total Realisasi (Aktual)</p>
+                        <p class="text-muted fw-medium mb-1">Total Realisasi (Inc. PPN)</p>
                         <h4 class="<?= $totalActual > $totalRap ? 'text-danger' : 'text-success' ?> mb-1">
                             <?= formatRupiah($totalActual) ?>
                         </h4>
-                        <small class="text-muted">Direct + Biaya Lain-Lain</small>
+                        <small class="text-muted">Direct + Biaya Lain-Lain (Netto)</small>
                     </div>
                     <div class="avatar-sm align-self-center ms-2 flex-shrink-0">
                         <span class="avatar-title rounded-circle <?= $totalActual > $totalRap ? 'bg-danger text-danger' : 'bg-success text-success' ?> bg-soft font-size-22">
@@ -138,11 +138,11 @@ $overallStats = getOverallProjectsRealtimeStats();
                 <?php $margin = $overallStats['net_margin'] ?? (($overallStats['total_rab'] ?? 0) - $totalActual); ?>
                 <div class="d-flex align-items-center">
                     <div class="flex-grow-1">
-                        <p class="text-muted fw-medium mb-1">Margin Potensial</p>
+                        <p class="text-muted fw-medium mb-1">Margin Potensial (Inc. PPN)</p>
                         <h4 class="<?= $margin >= 0 ? 'text-success' : 'text-danger' ?> mb-1">
                             <?= formatRupiah($margin) ?>
                         </h4>
-                        <small class="text-muted">Total RAB - Total Aktual</small>
+                        <small class="text-muted">RAB (Inc. PPN) - Realisasi (Inc. PPN)</small>
                     </div>
                     <div class="avatar-sm align-self-center ms-2 flex-shrink-0">
                         <span class="avatar-title rounded-circle <?= $margin >= 0 ? 'bg-success text-success' : 'bg-danger text-danger' ?> bg-soft font-size-22">
@@ -207,9 +207,12 @@ $overallStats = getOverallProjectsRealtimeStats();
             </div>
             <div class="card-body">
                 <?php 
-                $totalNonRabActual = $projectStats['total_non_rab_actual'] ?? getProjectNonRabActualTotal($projectId);
-                $consolidatedActual = $projectStats['total_consolidated_actual'] ?? (($projectStats['total_actual'] ?? 0) + $totalNonRabActual);
-                $netProjectMargin = $projectStats['net_project_margin'] ?? (($projectStats['total_rab'] ?? 0) - $consolidatedActual);
+                $totalNonRabActual = floatval($projectStats['total_non_rab_actual'] ?? 0);
+                $consolidatedActualExcl = floatval($projectStats['total_consolidated_actual'] ?? 0);
+                $consolidatedActualPpn = floatval($projectStats['total_consolidated_actual_ppn'] ?? 0);
+                $consolidatedActualInc = floatval($projectStats['total_consolidated_actual_inc_ppn_rounded'] ?? $consolidatedActualExcl);
+                $netProjectMargin = floatval($projectStats['net_project_margin_inc_ppn_rounded'] ?? (($projectStats['total_rab'] ?? 0) - $consolidatedActualInc));
+                $unallocDirect = floatval($projectStats['unallocated_overbudget']['total'] ?? 0);
                 ?>
                 <!-- Summary Cards -->
                 <div class="row mb-4">
@@ -217,29 +220,30 @@ $overallStats = getOverallProjectsRealtimeStats();
                         <div class="border rounded p-3 text-center bg-primary bg-opacity-10 h-100">
                             <h6 class="text-muted mb-1 small">RAB Kontrak (Inc. PPN)</h6>
                             <h5 class="text-primary mb-0 fw-bold"><?= formatRupiah($projectStats['total_rab']) ?></h5>
+                            <small class="text-muted">Excl. PPN: <?= formatRupiah($projectStats['subtotal_rab']) ?></small>
                         </div>
                     </div>
                     <div class="col-md-3 col-6 mb-2">
                         <div class="border rounded p-3 text-center bg-info bg-opacity-10 h-100">
-                            <h6 class="text-muted mb-1 small">RAP Direct Cost</h6>
+                            <h6 class="text-muted mb-1 small">RAP Direct Cost (Excl. PPN)</h6>
                             <h5 class="text-info mb-0 fw-bold"><?= formatRupiah($projectStats['total_rap']) ?></h5>
-                            <small class="text-muted">Realisasi: <?= formatRupiah($projectStats['total_actual']) ?></small>
+                            <small class="text-muted">Realisasi Direct: <?= formatRupiah($projectStats['total_actual']) ?></small>
                         </div>
                     </div>
                     <div class="col-md-3 col-6 mb-2">
                         <div class="border rounded p-3 text-center bg-purple bg-opacity-10 h-100" style="background-color: rgba(111, 66, 193, 0.1);">
-                            <h6 class="text-muted mb-1 small">Realisasi Biaya Lain-Lain</h6>
+                            <h6 class="text-muted mb-1 small">Biaya Lain-Lain (Excl. PPN)</h6>
                             <h5 class="mb-0 fw-bold" style="color: #6f42c1;"><?= formatRupiah($totalNonRabActual) ?></h5>
                             <small class="text-muted">Non-RAB Actual</small>
                         </div>
                     </div>
                     <div class="col-md-3 col-6 mb-2">
                         <div class="border rounded p-3 text-center bg-success bg-opacity-10 h-100">
-                            <h6 class="text-muted mb-1 small">Total Realisasi Proyek</h6>
+                            <h6 class="text-muted mb-1 small">Total Realisasi (Inc. PPN)</h6>
                             <h5 class="text-success mb-0 fw-bold">
-                                <?= formatRupiah($consolidatedActual) ?>
+                                <?= formatRupiah($consolidatedActualInc) ?>
                             </h5>
-                            <small class="text-muted">Direct + Biaya Lain-Lain</small>
+                            <small class="text-muted">Excl. PPN: <?= formatRupiah($consolidatedActualExcl) ?></small>
                         </div>
                     </div>
                 </div>
@@ -276,6 +280,16 @@ $overallStats = getOverallProjectsRealtimeStats();
                                 </td>
                             </tr>
                             <?php endforeach; ?>
+                            <?php if ($unallocDirect > 0.004): ?>
+                            <tr class="table-light">
+                                <td><strong>-</strong>. Realisasi Tanpa Pagu RAP</td>
+                                <td class="text-end"><?= formatRupiah(0) ?></td>
+                                <td class="text-end"><?= formatRupiah(0) ?></td>
+                                <td class="text-end"><?= formatRupiah($unallocDirect) ?></td>
+                                <td class="text-end text-danger fw-bold"><?= formatRupiah(-$unallocDirect) ?></td>
+                                <td class="text-end text-danger"><?= formatRupiah(-$unallocDirect) ?></td>
+                            </tr>
+                            <?php endif; ?>
                         </tbody>
                         <tfoot class="table-dark">
                             <tr>
@@ -379,23 +393,31 @@ $overallStats = getOverallProjectsRealtimeStats();
                 
                 <table class="table table-sm mb-3 align-middle">
                     <tr>
-                        <td class="text-muted small">RAB Kontrak (Nilai Proyek)</td>
+                        <td class="text-muted small">RAB Kontrak (Inc. PPN)</td>
                         <td class="text-end"><strong><?= formatRupiah($projectStats['total_rab']) ?></strong></td>
                     </tr>
                     <tr>
-                        <td class="text-muted small">Realisasi Direct Cost</td>
+                        <td class="text-muted small">Realisasi Direct Cost (Excl. PPN)</td>
                         <td class="text-end text-primary"><strong><?= formatRupiah($projectStats['total_actual']) ?></strong></td>
                     </tr>
                     <tr>
-                        <td class="text-muted small">Realisasi Biaya Lain-Lain</td>
+                        <td class="text-muted small">Realisasi Biaya Lain-Lain (Excl. PPN)</td>
                         <td class="text-end" style="color: #6f42c1;"><strong><?= formatRupiah($totalNonRabActual) ?></strong></td>
                     </tr>
+                    <tr>
+                        <td class="text-muted small">Subtotal Realisasi (Excl. PPN)</td>
+                        <td class="text-end"><strong><?= formatRupiah($consolidatedActualExcl) ?></strong></td>
+                    </tr>
+                    <tr>
+                        <td class="text-muted small">PPN Realisasi (<?= number_format($projectStats['project']['ppn_percentage'] ?? 11, 2, ',', '.') ?>%)</td>
+                        <td class="text-end"><?= formatRupiah($consolidatedActualPpn) ?></td>
+                    </tr>
                     <tr class="table-light">
-                        <td><strong>Total Realisasi Proyek</strong></td>
-                        <td class="text-end"><strong><?= formatRupiah($consolidatedActual) ?></strong></td>
+                        <td><strong>Total Realisasi (Inc. PPN Dibulatkan)</strong></td>
+                        <td class="text-end"><strong><?= formatRupiah($consolidatedActualInc) ?></strong></td>
                     </tr>
                     <tr class="table-warning bg-opacity-25">
-                        <td><strong class="text-dark">Margin Bersih Proyek</strong></td>
+                        <td><strong class="text-dark">Margin Bersih Proyek (Inc. PPN)</strong></td>
                         <td class="text-end <?= $netProjectMargin >= 0 ? 'text-success' : 'text-danger' ?>">
                             <strong class="fs-6"><?= formatRupiah($netProjectMargin) ?></strong>
                             <div class="small <?= $netMarginPct >= 0 ? 'text-success' : 'text-danger' ?>"><?= number_format($netMarginPct, 2) ?>% Kontrak</div>
@@ -445,9 +467,9 @@ $overallStats = getOverallProjectsRealtimeStats();
                                 <th>Nama Proyek</th>
                                 <th width="100" class="text-center">Status</th>
                                 <th width="130">Wilayah</th>
-                                <th width="150" class="text-end">RAB (Kontrak)</th>
-                                <th width="150" class="text-end">RAP (Budget)</th>
-                                <th width="150" class="text-end">Realisasi (Aktual)</th>
+                                <th width="150" class="text-end">RAB (Inc. PPN)</th>
+                                <th width="150" class="text-end">RAP (Inc. PPN)</th>
+                                <th width="150" class="text-end">Realisasi (Inc. PPN)</th>
                                 <th width="140" class="text-end">Sisa RAP</th>
                                 <th width="140" class="text-end">Margin</th>
                                 <th width="100" class="text-center">% Pemakaian</th>
@@ -461,8 +483,8 @@ $overallStats = getOverallProjectsRealtimeStats();
                             foreach ($projects as $p):
                                 $pStats = calculateProjectRealtimeStats($p['id']);
                                 $rRab = floatval($pStats['total_rab'] ?? 0);
-                                $rRap = floatval($pStats['total_rap'] ?? 0);
-                                $rAct = floatval($pStats['total_actual'] ?? 0);
+                                $rRap = floatval($pStats['total_rap_inc_ppn_rounded'] ?? 0);
+                                $rAct = floatval($pStats['total_consolidated_actual_inc_ppn_rounded'] ?? 0);
                                 $rSisa = $rRap - $rAct;
                                 $rMargin = $rRab - $rAct;
                                 $rPct = $rRap > 0 ? ($rAct / $rRap) * 100 : 0;
